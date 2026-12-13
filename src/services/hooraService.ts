@@ -1,0 +1,2153 @@
+import { User } from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  buildFirestoreErrorInfo,
+  db,
+  handleFirestoreError,
+  OperationType,
+} from '../firebase';
+import {
+  AppNotification,
+  ApprovalStatus,
+  AuditAction,
+  ExternalSource,
+  IncomingAnalyticsRequest,
+  IntegrationSyncLog,
+  InvitationStatus,
+  NotificationType,
+  SelectableTeamRole,
+  TaskAuditLog,
+  TaskItem,
+  TaskPriority,
+  TaskSource,
+  TaskStatus,
+  TaskType,
+  TeamInvitation,
+  TeamMember,
+  UserLink,
+  UserRole,
+  WorkspaceSettings,
+} from '../types';
+import {
+  DEFAULT_WORKSPACE_SETTINGS,
+  formatDeadline,
+  formatDurationCompact,
+  isLegacyRemovedMember,
+  isNonOperationalRole,
+  isReadOnlyRole,
+  isTaskApproachingDeadline,
+  isTaskEscalated,
+  isTaskOverdue,
+  normalizeTaskPriority,
+  ROLE_META,
+} from '../utils/taskHelpers';
+
+const WORKSPACE_ID = 'hoora-tech';
+const DEFAULT_ADMIN_MEMBER_ID = 'mem_irshad';
+const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function toMillis(val: unknown): number {
+  if (val instanceof Timestamp) return val.toMillis();
+  if (typeof val === 'number') return val;
+  return Date.now();
+}
+
+function makeDocId(prefix: string): string {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function logFirestoreListenerError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null,
+  onError?: (message: string) => void
+): void {
+  const errInfo = buildFirestoreErrorInfo(error, operationType, path);
+  console.error('Firestore Listener Error: ', JSON.stringify(errInfo));
+  onError?.(errInfo.error);
+}
+
+function generateSecureInviteToken(): string {
+  const bytes = new Uint8Array(24);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-';
+  let out = 'inv_';
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += alphabet[bytes[i] % alphabet.length];
+  }
+  return out;
+}
+
+export function resolveAdminMemberId(members: TeamMember[]): string {
+  return members.find((m) => m.role === 'admin')?.id || DEFAULT_ADMIN_MEMBER_ID;
+}
+
+export async function fetchUserLink(uid: string): Promise<UserLink | null> {
+  const path = `userLinks/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'userLinks', uid));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    return {
+      uid: String(d.uid),
+      workspaceId: String(d.workspaceId),
+      memberId: String(d.memberId),
+      role: (d.role as UserRole) || 'resource',
+      displayName: String(d.displayName),
+      inviteToken: d.inviteToken ? String(d.inviteToken) : undefined,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function checkAdminBootstrapEligibility(user: User): Promise<boolean> {
+  try {
+    const adminSnap = await getDoc(doc(db, 'admins', user.uid));
+    if (adminSnap.exists()) return true;
+  } catch {
+    // Continue to server check
+  }
+  try {
+    const idToken = await user.getIdToken();
+    const res = await fetch('/api/auth/admin-eligibility', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+    });
+    if (!res.ok) return false;
+    const body = (await res.json()) as { canBootstrapAdmin?: boolean };
+    return Boolean(body.canBootstrapAdmin);
+  } catch {
+    return false;
+  }
+}
+
+export async function ensureAdminSetup(user: User): Promise<UserLink> {
+  const memberId = DEFAULT_ADMIN_MEMBER_ID;
+  const displayName =
+    (user.displayName || 'Workspace Admin').trim().slice(0, 100) || 'Workspace Admin';
+
+  // Ensure /admins/{uid} marker exists
+  const adminRef = doc(db, 'admins', user.uid);
+  try {
+    const adminSnap = await getDoc(adminRef);
+    if (!adminSnap.exists() && user.email) {
+      await setDoc(adminRef, {
+        uid: user.uid,
+        workspaceId: WORKSPACE_ID,
+        email: user.email.trim().toLowerCase().slice(0, 200),
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `admins/${user.uid}`);
+  }
+
+  const memberRef = doc(db, 'members', memberId);
+  let resolvedName = displayName;
+  try {
+    const memberSnap = await getDoc(memberRef);
+    if (!memberSnap.exists()) {
+      await setDoc(memberRef, {
+        workspaceId: WORKSPACE_ID,
+        name: displayName,
+        role: 'admin',
+        designation: 'Admin · Hoora Technologies',
+        linkedUid: user.uid,
+        active: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const data = memberSnap.data();
+      resolvedName = String(data.name || displayName).slice(0, 100);
+      if (data.linkedUid !== user.uid || data.role !== 'admin') {
+        await updateDoc(memberRef, {
+          linkedUid: user.uid,
+          role: 'admin',
+          active: true,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `members/${memberId}`);
+  }
+
+  if (user.email) {
+    try {
+      await setDoc(doc(db, 'memberContacts', memberId), {
+        memberId,
+        linkedUid: user.uid,
+        email: user.email.trim().toLowerCase().slice(0, 200),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `memberContacts/${memberId}`);
+    }
+  }
+
+  const linkRef = doc(db, 'userLinks', user.uid);
+  try {
+    const existingLink = await getDoc(linkRef);
+    if (!existingLink.exists()) {
+      await setDoc(linkRef, {
+        uid: user.uid,
+        workspaceId: WORKSPACE_ID,
+        memberId,
+        role: 'admin',
+        displayName: resolvedName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else if (existingLink.data().role !== 'admin') {
+      await updateDoc(linkRef, {
+        role: 'admin',
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `userLinks/${user.uid}`);
+  }
+
+  return {
+    uid: user.uid,
+    workspaceId: WORKSPACE_ID,
+    memberId,
+    role: 'admin',
+    displayName: resolvedName,
+  };
+}
+
+/**
+ * One-time safe cleanup removing legacy hardcoded sample/demo roster profiles
+ * without touching historical tasks or audit logs.
+ */
+export async function cleanupRemovedDemoProfiles(
+  members: TeamMember[]
+): Promise<number> {
+  const targets = members.filter((m) => isLegacyRemovedMember(m));
+  if (targets.length === 0) return 0;
+
+  try {
+    const batch = writeBatch(db);
+    targets.forEach((m) => {
+      batch.delete(doc(db, 'members', m.id));
+      batch.delete(doc(db, 'memberContacts', m.id));
+      if (m.linkedUid) {
+        batch.delete(doc(db, 'userLinks', m.linkedUid));
+      }
+    });
+    await batch.commit();
+    return targets.length;
+  } catch (error) {
+    console.warn('Legacy demo profile cleanup skipped or partial:', error);
+    return 0;
+  }
+}
+
+export function subscribeInvitations(
+  isAdmin: boolean,
+  onData: (invitations: TeamInvitation[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  if (!isAdmin) {
+    onData([]);
+    return () => {};
+  }
+  const q = query(
+    collection(db, 'invitations'),
+    where('workspaceId', '==', WORKSPACE_ID),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: TeamInvitation[] = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          token: String(data.token || d.id),
+          workspaceId: String(data.workspaceId),
+          memberId: String(data.memberId),
+          name: String(data.name),
+          email: String(data.email),
+          designation: String(data.designation || 'Data Analyst'),
+          role: (data.role as SelectableTeamRole) || 'resource',
+          status: (data.status as InvitationStatus) || 'pending',
+          invitedByUid: String(data.invitedByUid || ''),
+          invitedByName: String(data.invitedByName || 'Admin'),
+          expiresAtMs: Number(data.expiresAtMs || 0),
+          sentAtMs: Number(data.sentAtMs || 0),
+          acceptedByUid: String(data.acceptedByUid || ''),
+          acceptedAtMs: Number(data.acceptedAtMs || 0),
+          createdAtMs: Number(data.createdAtMs || toMillis(data.createdAt)),
+          updatedAtMs: toMillis(data.updatedAt),
+        };
+      });
+      list.sort((a, b) => b.createdAtMs - a.createdAtMs);
+      onData(list);
+    },
+    (error) => {
+      logFirestoreListenerError(error, OperationType.LIST, 'invitations', onError);
+    }
+  );
+}
+
+export async function createInvitation(
+  input: {
+    name: string;
+    designation: string;
+    email: string;
+    role: SelectableTeamRole;
+  },
+  actorContext: {
+    uid: string;
+    memberId: string;
+    name: string;
+    role: UserRole;
+  }
+): Promise<TeamInvitation> {
+  const cleanName = input.name.trim().slice(0, 100);
+  const cleanEmail = input.email.trim().toLowerCase().slice(0, 200);
+  const cleanDesignation = (input.designation.trim() || 'Data Analyst').slice(0, 100);
+  const safeRole: SelectableTeamRole =
+    input.role === 'manager' || input.role === 'director' ? input.role : 'resource';
+
+  if (!cleanName || !cleanEmail || !cleanEmail.includes('@')) {
+    throw new Error('A valid full name and email address are required.');
+  }
+
+  try {
+    const existingContactQ = query(
+      collection(db, 'memberContacts'),
+      where('email', '==', cleanEmail),
+      limit(1)
+    );
+    const existingContactSnap = await getDocs(existingContactQ);
+    if (!existingContactSnap.empty) {
+      const existingMemberId = String(
+        existingContactSnap.docs[0].data().memberId || existingContactSnap.docs[0].id
+      );
+      const existingMemberSnap = await getDoc(doc(db, 'members', existingMemberId));
+      if (existingMemberSnap.exists() && existingMemberSnap.data().linkedUid) {
+        throw new Error(`An active team member with email "${cleanEmail}" already exists.`);
+      }
+    }
+
+    const slug = cleanName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_|_$/g, '');
+    const memberId = `mem_${slug || 'member'}_${Date.now().toString(36)}`;
+    const token = generateSecureInviteToken();
+    const now = Date.now();
+    const expiresAtMs = now + INVITE_TTL_MS;
+
+    const batch = writeBatch(db);
+
+    batch.set(doc(db, 'members', memberId), {
+      workspaceId: WORKSPACE_ID,
+      name: cleanName,
+      role: safeRole,
+      designation: cleanDesignation,
+      linkedUid: '',
+      active: false,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    batch.set(doc(db, 'memberContacts', memberId), {
+      memberId,
+      linkedUid: '',
+      email: cleanEmail,
+      updatedAt: serverTimestamp(),
+    });
+
+    batch.set(doc(db, 'invitations', token), {
+      token,
+      workspaceId: WORKSPACE_ID,
+      memberId,
+      name: cleanName,
+      email: cleanEmail,
+      designation: cleanDesignation,
+      role: safeRole,
+      status: 'pending',
+      invitedByUid: actorContext.uid,
+      invitedByName: actorContext.name.slice(0, 100) || 'Admin',
+      expiresAtMs,
+      expiresAt: Timestamp.fromMillis(expiresAtMs),
+      sentAtMs: 0,
+      acceptedByUid: '',
+      acceptedAtMs: 0,
+      createdAtMs: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    addAuditLogToBatch(
+      batch,
+      {
+        taskId: memberId,
+        taskCode: 'INVITE',
+        taskTitle: cleanName,
+        action: 'member_added',
+        actorUid: actorContext.uid,
+        actorMemberId: actorContext.memberId,
+        actorName: actorContext.name,
+        actorRole: actorContext.role,
+        intendedAssigneeId: memberId,
+        intendedAssigneeName: cleanName,
+        fromStatus: '',
+        toStatus: safeRole,
+        note: `Issued single-use ${ROLE_META[safeRole].label} invitation for ${cleanName} (${cleanEmail})`,
+      },
+      now
+    );
+
+    await batch.commit();
+
+    return {
+      token,
+      workspaceId: WORKSPACE_ID,
+      memberId,
+      name: cleanName,
+      email: cleanEmail,
+      designation: cleanDesignation,
+      role: safeRole,
+      status: 'pending',
+      invitedByUid: actorContext.uid,
+      invitedByName: actorContext.name,
+      expiresAtMs,
+      sentAtMs: 0,
+      acceptedByUid: '',
+      acceptedAtMs: 0,
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+  } catch (error) {
+    if (error instanceof Error && (error.message.includes('already exists') || error.message.includes('valid full name'))) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.CREATE, `invitations/${cleanEmail}`);
+  }
+}
+
+export async function sendInvitationEmail(
+  invite: TeamInvitation,
+  user: User,
+  inviteUrl: string
+): Promise<{ sent: boolean; configured: boolean; message: string }> {
+  const idToken = await user.getIdToken();
+  const res = await fetch('/api/invitations/send', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      toEmail: invite.email,
+      recipientName: invite.name,
+      roleLabel: ROLE_META[invite.role]?.label || invite.role,
+      inviterName: invite.invitedByName,
+      inviteUrl,
+    }),
+  });
+
+  const body = (await res.json().catch(() => ({}))) as {
+    sent?: boolean;
+    configured?: boolean;
+    reason?: string;
+    error?: string;
+  };
+
+  if (res.ok && body.sent) {
+    await updateDoc(doc(db, 'invitations', invite.token), {
+      status: 'sent',
+      sentAtMs: Date.now(),
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      sent: true,
+      configured: true,
+      message: `Invitation email sent to ${invite.email}.`,
+    };
+  }
+
+  return {
+    sent: false,
+    configured: Boolean(body.configured),
+    message:
+      body.reason ||
+      body.error ||
+      'Email delivery is not configured on this server. Copy and share the invitation link manually.',
+  };
+}
+
+export async function revokeInvitation(
+  invite: TeamInvitation,
+  actorContext: {
+    uid: string;
+    memberId: string;
+    name: string;
+    role: UserRole;
+  }
+): Promise<void> {
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'invitations', invite.token), {
+      status: 'revoked',
+      updatedAt: serverTimestamp(),
+    });
+
+    const memberSnap = await getDoc(doc(db, 'members', invite.memberId));
+    if (memberSnap.exists() && !memberSnap.data().linkedUid) {
+      batch.delete(doc(db, 'members', invite.memberId));
+      batch.delete(doc(db, 'memberContacts', invite.memberId));
+    }
+
+    addAuditLogToBatch(
+      batch,
+      {
+        taskId: invite.memberId,
+        taskCode: 'INVITE',
+        taskTitle: invite.name,
+        action: 'member_removed',
+        actorUid: actorContext.uid,
+        actorMemberId: actorContext.memberId,
+        actorName: actorContext.name,
+        actorRole: actorContext.role,
+        intendedAssigneeId: invite.memberId,
+        intendedAssigneeName: invite.name,
+        fromStatus: invite.status,
+        toStatus: 'revoked',
+        note: `Revoked invitation for ${invite.name} (${invite.email})`,
+      },
+      Date.now()
+    );
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `invitations/${invite.token}`);
+  }
+}
+
+export async function fetchInvitationForUser(
+  token: string
+): Promise<{ invitation: TeamInvitation | null; errorReason?: string }> {
+  const cleanToken = token.trim();
+  if (!cleanToken) {
+    return { invitation: null, errorReason: 'Missing invitation token.' };
+  }
+  try {
+    const snap = await getDoc(doc(db, 'invitations', cleanToken));
+    if (!snap.exists()) {
+      return { invitation: null, errorReason: 'This invitation link does not exist or has expired.' };
+    }
+    const data = snap.data();
+    const invite: TeamInvitation = {
+      token: String(data.token || snap.id),
+      workspaceId: String(data.workspaceId),
+      memberId: String(data.memberId),
+      name: String(data.name),
+      email: String(data.email),
+      designation: String(data.designation || 'Data Analyst'),
+      role: (data.role as SelectableTeamRole) || 'resource',
+      status: (data.status as InvitationStatus) || 'pending',
+      invitedByUid: String(data.invitedByUid || ''),
+      invitedByName: String(data.invitedByName || 'Admin'),
+      expiresAtMs: Number(data.expiresAtMs || 0),
+      sentAtMs: Number(data.sentAtMs || 0),
+      acceptedByUid: String(data.acceptedByUid || ''),
+      acceptedAtMs: Number(data.acceptedAtMs || 0),
+      createdAtMs: Number(data.createdAtMs || toMillis(data.createdAt)),
+      updatedAtMs: toMillis(data.updatedAt),
+    };
+    return { invitation: invite };
+  } catch {
+    return {
+      invitation: null,
+      errorReason:
+        'This invitation could not be verified for your signed-in email address. Make sure you sign in with the exact invited Google account.',
+    };
+  }
+}
+
+export async function acceptInvitation(
+  user: User,
+  invite: TeamInvitation
+): Promise<UserLink> {
+  if (!user.emailVerified || !user.email) {
+    throw new Error('A verified Google email address is required to accept an invitation.');
+  }
+  if (user.email.trim().toLowerCase() !== invite.email.trim().toLowerCase()) {
+    throw new Error(`Please sign in with ${invite.email} to accept this invitation.`);
+  }
+  if (invite.status !== 'pending' && invite.status !== 'sent') {
+    throw new Error(`This invitation is ${invite.status} and cannot be used.`);
+  }
+  if (invite.expiresAtMs > 0 && Date.now() >= invite.expiresAtMs) {
+    throw new Error('This invitation link has expired. Ask the Workspace Admin for a new invitation.');
+  }
+
+  const now = Date.now();
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'invitations', invite.token), {
+      status: 'accepted',
+      acceptedByUid: user.uid,
+      acceptedAtMs: now,
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'members', invite.memberId), {
+      linkedUid: user.uid,
+      active: true,
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'memberContacts', invite.memberId), {
+      linkedUid: user.uid,
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'userLinks', user.uid), {
+      uid: user.uid,
+      workspaceId: WORKSPACE_ID,
+      memberId: invite.memberId,
+      role: invite.role,
+      displayName: invite.name,
+      inviteToken: invite.token,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+
+    return {
+      uid: user.uid,
+      workspaceId: WORKSPACE_ID,
+      memberId: invite.memberId,
+      role: invite.role,
+      displayName: invite.name,
+      inviteToken: invite.token,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `invitations/${invite.token}`);
+  }
+}
+
+export function subscribeMembers(
+  onData: (members: TeamMember[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  const q = query(
+    collection(db, 'members'),
+    where('workspaceId', '==', WORKSPACE_ID),
+    limit(100)
+  );
+  const roleRank: Record<UserRole, number> = {
+    admin: 0,
+    director: 1,
+    manager: 2,
+    supervisor: 3,
+    resource: 4,
+  };
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: TeamMember[] = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          workspaceId: String(data.workspaceId),
+          name: String(data.name),
+          role: (data.role as UserRole) || 'resource',
+          designation: String(data.designation),
+          linkedUid: String(data.linkedUid || ''),
+          active: Boolean(data.active),
+        };
+      });
+      list.sort((a, b) => {
+        const diff = (roleRank[a.role] ?? 3) - (roleRank[b.role] ?? 3);
+        if (diff !== 0) return diff;
+        return a.name.localeCompare(b.name);
+      });
+      onData(list);
+    },
+    (error) => {
+      logFirestoreListenerError(error, OperationType.LIST, 'members', onError);
+    }
+  );
+}
+
+export function subscribeMemberContacts(
+  canViewAll: boolean,
+  onData: (emailByMemberId: Record<string, string>) => void,
+  onError?: (message: string) => void
+): () => void {
+  if (!canViewAll) {
+    onData({});
+    return () => {};
+  }
+  const q = query(collection(db, 'memberContacts'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const map: Record<string, string> = {};
+      snap.docs.forEach((d) => {
+        const data = d.data();
+        if (data.memberId && data.email) {
+          map[String(data.memberId)] = String(data.email);
+        }
+      });
+      onData(map);
+    },
+    (error) => {
+      logFirestoreListenerError(error, OperationType.LIST, 'memberContacts', onError);
+    }
+  );
+}
+
+export function subscribeTasks(
+  onData: (tasks: TaskItem[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  const q = query(
+    collection(db, 'tasks'),
+    where('workspaceId', '==', WORKSPACE_ID),
+    limit(500)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: TaskItem[] = snap.docs.map((d) => {
+        const data = d.data();
+        const status = (data.status as TaskStatus) || 'allotted';
+        const approvalStatus: ApprovalStatus =
+          (data.approvalStatus as ApprovalStatus) ||
+          (status === 'pending_approval'
+            ? 'pending_approval'
+            : status === 'rejected'
+              ? 'rejected'
+              : status === 'approved'
+                ? 'approved'
+                : 'not_required');
+
+        return {
+          id: d.id,
+          workspaceId: String(data.workspaceId),
+          taskCode: String(data.taskCode),
+          title: String(data.title),
+          description: String(data.description || ''),
+          taskType: (data.taskType as TaskType) || 'regular',
+          source: (data.source as TaskSource) || 'allotted',
+          priority: normalizeTaskPriority(data.priority),
+          status,
+          approvalStatus,
+          assigneeId: String(data.assigneeId || ''),
+          assigneeName: String(data.assigneeName || ''),
+          intendedAssigneeId: String(data.intendedAssigneeId || data.assigneeId || ''),
+          intendedAssigneeName: String(
+            data.intendedAssigneeName || data.assigneeName || ''
+          ),
+          allottedByName: String(data.allottedByName || ''),
+          createdByUid: String(data.createdByUid || ''),
+          requestedByUid: String(data.requestedByUid || data.createdByUid || ''),
+          requestedByMemberId: String(data.requestedByMemberId || ''),
+          requestedByName: String(data.requestedByName || data.allottedByName || ''),
+          requestedByRole: (data.requestedByRole as UserRole) || 'resource',
+          submittedAtMs: Number(data.submittedAtMs || toMillis(data.createdAt)),
+          reviewedByUid: String(data.reviewedByUid || ''),
+          reviewedByName: String(data.reviewedByName || ''),
+          reviewedAtMs: Number(data.reviewedAtMs || 0),
+          rejectionReason: String(data.rejectionReason || ''),
+          tatLabel: String(data.tatLabel || ''),
+          tatDeadlineMs: Number(data.tatDeadlineMs || 0),
+          updateNote: String(data.updateNote || ''),
+          delayReason: String(data.delayReason || ''),
+          improvementNote: String(data.improvementNote || ''),
+          completedAtMs: Number(data.completedAtMs || 0),
+          externalSource: (data.externalSource as ExternalSource) || 'none',
+          externalTicketId: String(data.externalTicketId || ''),
+          externalUrl: String(data.externalUrl || ''),
+          createdAtMs: toMillis(data.createdAt),
+          updatedAtMs: toMillis(data.updatedAt),
+        };
+      });
+      onData(list);
+    },
+    (error) => {
+      logFirestoreListenerError(error, OperationType.LIST, 'tasks', onError);
+    }
+  );
+}
+
+export function subscribeTaskAuditLogs(
+  onData: (logs: Array<TaskAuditLog>) => void,
+  onError?: (message: string) => void
+): () => void {
+  const q = query(
+    collection(db, 'taskAuditLogs'),
+    where('workspaceId', '==', WORKSPACE_ID),
+    limit(300)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: TaskAuditLog[] = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          workspaceId: String(data.workspaceId),
+          taskId: String(data.taskId),
+          taskCode: String(data.taskCode),
+          taskTitle: String(data.taskTitle),
+          action: data.action as AuditAction,
+          actorUid: String(data.actorUid),
+          actorMemberId: String(data.actorMemberId),
+          actorName: String(data.actorName),
+          actorRole: (data.actorRole as UserRole) || 'resource',
+          intendedAssigneeId: String(data.intendedAssigneeId || ''),
+          intendedAssigneeName: String(data.intendedAssigneeName || ''),
+          fromStatus: String(data.fromStatus || ''),
+          toStatus: String(data.toStatus || ''),
+          note: String(data.note || ''),
+          timestampMs: Number(data.timestampMs || toMillis(data.createdAt)),
+        };
+      });
+      list.sort((a, b) => b.timestampMs - a.timestampMs);
+      onData(list);
+    },
+    (error) => {
+      logFirestoreListenerError(error, OperationType.LIST, 'taskAuditLogs', onError);
+    }
+  );
+}
+
+export function subscribeNotifications(
+  memberId: string,
+  onData: (notifications: AppNotification[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  if (!memberId) {
+    onData([]);
+    return () => {};
+  }
+  const q = query(
+    collection(db, 'notifications'),
+    where('workspaceId', '==', WORKSPACE_ID),
+    where('recipientMemberId', '==', memberId),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: AppNotification[] = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          workspaceId: String(data.workspaceId),
+          recipientMemberId: String(data.recipientMemberId),
+          type: data.type as NotificationType,
+          taskId: String(data.taskId),
+          taskCode: String(data.taskCode),
+          title: String(data.title),
+          message: String(data.message),
+          actorName: String(data.actorName),
+          read: Boolean(data.read),
+          createdAtMs: Number(data.createdAtMs || toMillis(data.createdAt)),
+        };
+      });
+      list.sort((a, b) => b.createdAtMs - a.createdAtMs);
+      onData(list);
+    },
+    (error) => {
+      logFirestoreListenerError(error, OperationType.LIST, 'notifications', onError);
+    }
+  );
+}
+
+export function subscribeIncomingRequests(
+  onData: (requests: IncomingAnalyticsRequest[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  const q = query(
+    collection(db, 'incomingRequests'),
+    where('workspaceId', '==', WORKSPACE_ID),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: IncomingAnalyticsRequest[] = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          workspaceId: String(data.workspaceId),
+          externalTicketId: String(data.externalTicketId),
+          sourceSystem:
+            (data.sourceSystem as 'hoora_launchpad' | 'google_sheets') ||
+            'hoora_launchpad',
+          title: String(data.title),
+          description: String(data.description || ''),
+          requesterName: String(data.requesterName || ''),
+          requesterTeam: String(data.requesterTeam || ''),
+          priority: normalizeTaskPriority(data.priority),
+          ticketUrl: String(data.ticketUrl || ''),
+          suggestedTaskType: (data.suggestedTaskType as TaskType) || 'regular',
+          suggestedTatLabel: String(data.suggestedTatLabel || '4 Hours'),
+          status: (data.status as IncomingAnalyticsRequest['status']) || 'new',
+          convertedTaskId: String(data.convertedTaskId || ''),
+          createdByUid: String(data.createdByUid || ''),
+          createdAtMs: Number(data.createdAtMs || toMillis(data.createdAt)),
+          updatedAtMs: toMillis(data.updatedAt),
+        };
+      });
+      list.sort((a, b) => b.createdAtMs - a.createdAtMs);
+      onData(list);
+    },
+    (error) => {
+      logFirestoreListenerError(error, OperationType.LIST, 'incomingRequests', onError);
+    }
+  );
+}
+
+export async function migrateUrgentPrioritiesToHigh(): Promise<number> {
+  let updatedCount = 0;
+  try {
+    const taskQ = query(
+      collection(db, 'tasks'),
+      where('workspaceId', '==', WORKSPACE_ID),
+      where('priority', 'in', ['urgent', 'critical'])
+    );
+    const taskSnap = await getDocs(taskQ);
+
+    const reqQ = query(
+      collection(db, 'incomingRequests'),
+      where('workspaceId', '==', WORKSPACE_ID),
+      where('priority', 'in', ['urgent', 'critical'])
+    );
+    const reqSnap = await getDocs(reqQ);
+
+    if (taskSnap.empty && reqSnap.empty) return 0;
+
+    const batch = writeBatch(db);
+    taskSnap.docs.forEach((d) => {
+      batch.update(d.ref, { priority: 'high', updatedAt: serverTimestamp() });
+      updatedCount += 1;
+    });
+    reqSnap.docs.forEach((d) => {
+      batch.update(d.ref, { priority: 'high', updatedAt: serverTimestamp() });
+      updatedCount += 1;
+    });
+    await batch.commit();
+  } catch (error) {
+    console.warn('Priority migration skipped or partial:', error);
+  }
+  return updatedCount;
+}
+
+export async function updateTeamMemberRole(
+  member: TeamMember,
+  nextRole: SelectableTeamRole,
+  actorContext?: {
+    uid: string;
+    memberId: string;
+    name: string;
+    role: UserRole;
+  }
+): Promise<void> {
+  if (member.role === 'admin') {
+    throw new Error('The Workspace Admin role cannot be changed.');
+  }
+  const safeRole: SelectableTeamRole =
+    nextRole === 'manager' || nextRole === 'director' ? nextRole : 'resource';
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'members', member.id), {
+      role: safeRole,
+      updatedAt: serverTimestamp(),
+    });
+    if (member.linkedUid) {
+      batch.update(doc(db, 'userLinks', member.linkedUid), {
+        role: safeRole,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    if (actorContext) {
+      addAuditLogToBatch(
+        batch,
+        {
+          taskId: member.id,
+          taskCode: 'TEAM',
+          taskTitle: member.name,
+          action: 'role_changed',
+          actorUid: actorContext.uid,
+          actorMemberId: actorContext.memberId,
+          actorName: actorContext.name,
+          actorRole: actorContext.role,
+          intendedAssigneeId: member.id,
+          intendedAssigneeName: member.name,
+          fromStatus: member.role,
+          toStatus: safeRole,
+          note: `Changed ${member.name}'s role from ${member.role} to ${safeRole}`,
+        },
+        Date.now()
+      );
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `members/${member.id}`);
+  }
+}
+
+export async function removeTeamMember(
+  memberId: string,
+  actorContext?: {
+    uid: string;
+    memberId: string;
+    name: string;
+    role: UserRole;
+  }
+): Promise<void> {
+  try {
+    const memberRef = doc(db, 'members', memberId);
+    const snap = await getDoc(memberRef);
+    if (snap.exists() && snap.data().role === 'admin') {
+      throw new Error('The Workspace Admin cannot be removed.');
+    }
+    const linkedUid = snap.exists() ? String(snap.data().linkedUid || '') : '';
+    const memberName = snap.exists() ? String(snap.data().name || memberId) : memberId;
+    const prevRole = snap.exists() ? String(snap.data().role || 'resource') : 'resource';
+
+    const batch = writeBatch(db);
+    batch.delete(memberRef);
+    batch.delete(doc(db, 'memberContacts', memberId));
+    if (linkedUid) {
+      batch.delete(doc(db, 'userLinks', linkedUid));
+    }
+    if (actorContext) {
+      addAuditLogToBatch(
+        batch,
+        {
+          taskId: memberId,
+          taskCode: 'TEAM',
+          taskTitle: memberName,
+          action: 'member_removed',
+          actorUid: actorContext.uid,
+          actorMemberId: actorContext.memberId,
+          actorName: actorContext.name,
+          actorRole: actorContext.role,
+          intendedAssigneeId: memberId,
+          intendedAssigneeName: memberName,
+          fromStatus: prevRole,
+          toStatus: 'removed',
+          note: `Removed ${memberName} from Hoora Technologies roster`,
+        },
+        Date.now()
+      );
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `members/${memberId}`);
+  }
+}
+
+interface AuditLogPayload {
+  taskId: string;
+  taskCode: string;
+  taskTitle: string;
+  action: AuditAction;
+  actorUid: string;
+  actorMemberId: string;
+  actorName: string;
+  actorRole: UserRole;
+  intendedAssigneeId: string;
+  intendedAssigneeName: string;
+  fromStatus: string;
+  toStatus: string;
+  note: string;
+}
+
+function addAuditLogToBatch(
+  batch: ReturnType<typeof writeBatch>,
+  payload: AuditLogPayload,
+  timestampMs: number
+) {
+  const logId = makeDocId('audit');
+  batch.set(doc(db, 'taskAuditLogs', logId), {
+    workspaceId: WORKSPACE_ID,
+    taskId: payload.taskId,
+    taskCode: payload.taskCode.slice(0, 32),
+    taskTitle: payload.taskTitle.slice(0, 200),
+    action: payload.action,
+    actorUid: payload.actorUid,
+    actorMemberId: payload.actorMemberId,
+    actorName: payload.actorName.slice(0, 100),
+    actorRole: payload.actorRole,
+    intendedAssigneeId: payload.intendedAssigneeId,
+    intendedAssigneeName: payload.intendedAssigneeName.slice(0, 100),
+    fromStatus: payload.fromStatus.slice(0, 40),
+    toStatus: payload.toStatus.slice(0, 40),
+    note: payload.note.slice(0, 500),
+    timestampMs,
+    createdAt: serverTimestamp(),
+  });
+}
+
+function addNotificationToBatch(
+  batch: ReturnType<typeof writeBatch>,
+  payload: {
+    recipientMemberId: string;
+    type: NotificationType;
+    taskId: string;
+    taskCode: string;
+    title: string;
+    message: string;
+    actorName: string;
+  },
+  createdAtMs: number
+) {
+  const notifId = makeDocId('notif');
+  batch.set(doc(db, 'notifications', notifId), {
+    workspaceId: WORKSPACE_ID,
+    recipientMemberId: payload.recipientMemberId,
+    type: payload.type,
+    taskId: payload.taskId,
+    taskCode: payload.taskCode.slice(0, 32),
+    title: payload.title.slice(0, 200),
+    message: payload.message.slice(0, 500),
+    actorName: payload.actorName.slice(0, 100),
+    read: false,
+    createdAtMs,
+    createdAt: serverTimestamp(),
+  });
+}
+
+async function assertOperationalAssignee(memberId: string): Promise<void> {
+  if (!memberId) {
+    throw new Error('An operational Resource assignee is required.');
+  }
+  const snap = await getDoc(doc(db, 'members', memberId));
+  if (snap.exists()) {
+    const role = snap.data().role as UserRole | undefined;
+    if (isNonOperationalRole(role)) {
+      throw new Error(
+        'Manager, Director, and Admin accounts cannot be assigned operational tasks.'
+      );
+    }
+  }
+}
+
+export async function createTaskDoc(input: {
+  taskCode: string;
+  title: string;
+  description: string;
+  taskType: TaskType;
+  source: TaskSource;
+  priority: TaskPriority;
+  status: TaskStatus;
+  assigneeId: string;
+  assigneeName: string;
+  allottedByName: string;
+  createdByUid: string;
+  actorMemberId: string;
+  actorRole: UserRole;
+  isAdminActor: boolean;
+  adminMemberId?: string;
+  tatLabel: string;
+  tatDeadlineMs: number;
+  updateNote: string;
+  externalSource?: ExternalSource;
+  externalTicketId?: string;
+  externalUrl?: string;
+}): Promise<{ taskId: string; requiresApproval: boolean }> {
+  if (isReadOnlyRole(input.actorRole)) {
+    throw new Error('Manager and Director accounts have view-only access and cannot create or assign tasks.');
+  }
+  await assertOperationalAssignee(input.assigneeId);
+
+  const id = makeDocId('task');
+  const now = Date.now();
+  const isAssigningToOther = input.assigneeId !== input.actorMemberId;
+  const requiresApproval = !input.isAdminActor && isAssigningToOther;
+  const targetAdminMemberId = input.adminMemberId || DEFAULT_ADMIN_MEMBER_ID;
+
+  const taskCode = input.taskCode.trim().slice(0, 32) || 'HR-101';
+  const cleanTitle = input.title.trim().slice(0, 200);
+  const cleanIntendedName = input.assigneeName.trim().slice(0, 100) || 'Team Member';
+  const cleanActorName = input.allottedByName.trim().slice(0, 100) || 'Team Member';
+
+  const finalStatus: TaskStatus = requiresApproval
+    ? 'pending_approval'
+    : input.status;
+  const finalApprovalStatus: ApprovalStatus = requiresApproval
+    ? 'pending_approval'
+    : 'not_required';
+  const finalAssigneeId = requiresApproval ? '' : input.assigneeId;
+  const finalAssigneeName = requiresApproval ? '' : cleanIntendedName;
+  const completedAtMs = finalStatus === 'completed' ? now : 0;
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'tasks', id), {
+      workspaceId: WORKSPACE_ID,
+      taskCode,
+      title: cleanTitle,
+      description: input.description.trim().slice(0, 1000),
+      taskType: input.taskType,
+      source: input.source,
+      priority: normalizeTaskPriority(input.priority),
+      status: finalStatus,
+      approvalStatus: finalApprovalStatus,
+      assigneeId: finalAssigneeId,
+      assigneeName: finalAssigneeName,
+      intendedAssigneeId: input.assigneeId,
+      intendedAssigneeName: cleanIntendedName,
+      allottedByName: cleanActorName,
+      createdByUid: input.createdByUid,
+      requestedByUid: input.createdByUid,
+      requestedByMemberId: input.actorMemberId,
+      requestedByName: cleanActorName,
+      requestedByRole: input.actorRole,
+      submittedAtMs: now,
+      reviewedByUid: '',
+      reviewedByName: '',
+      reviewedAtMs: 0,
+      rejectionReason: '',
+      tatLabel: input.tatLabel.trim().slice(0, 60) || 'Custom TAT',
+      tatDeadlineMs: input.tatDeadlineMs,
+      updateNote: input.updateNote.trim().slice(0, 500),
+      delayReason: '',
+      improvementNote: '',
+      completedAtMs,
+      externalSource: input.externalSource || 'none',
+      externalTicketId: (input.externalTicketId || '').trim().slice(0, 128),
+      externalUrl: (input.externalUrl || '').trim().slice(0, 500),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    addAuditLogToBatch(
+      batch,
+      {
+        taskId: id,
+        taskCode,
+        taskTitle: cleanTitle,
+        action: requiresApproval ? 'submitted_for_approval' : 'created_direct',
+        actorUid: input.createdByUid,
+        actorMemberId: input.actorMemberId,
+        actorName: cleanActorName,
+        actorRole: input.actorRole,
+        intendedAssigneeId: input.assigneeId,
+        intendedAssigneeName: cleanIntendedName,
+        fromStatus: '',
+        toStatus: finalStatus,
+        note: requiresApproval
+          ? `Requested Admin approval to assign to ${cleanIntendedName}`
+          : input.isAdminActor
+            ? `Directly assigned to ${cleanIntendedName}`
+            : 'Self-task created',
+      },
+      now
+    );
+
+    if (requiresApproval) {
+      addNotificationToBatch(
+        batch,
+        {
+          recipientMemberId: targetAdminMemberId,
+          type: 'approval_requested',
+          taskId: id,
+          taskCode,
+          title: `Approval needed: ${cleanTitle}`,
+          message: `${cleanActorName} (${ROLE_META[input.actorRole]?.label || input.actorRole}) requested assignment to ${cleanIntendedName}.`,
+          actorName: cleanActorName,
+        },
+        now
+      );
+    } else if (input.isAdminActor && finalAssigneeId && finalAssigneeId !== input.actorMemberId) {
+      addNotificationToBatch(
+        batch,
+        {
+          recipientMemberId: finalAssigneeId,
+          type: 'task_assigned',
+          taskId: id,
+          taskCode,
+          title: `New task allotted: ${cleanTitle}`,
+          message: `${cleanActorName} assigned ${taskCode} (${input.tatLabel}).`,
+          actorName: cleanActorName,
+        },
+        now
+      );
+    }
+
+    await batch.commit();
+    return { taskId: id, requiresApproval };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `tasks/${id}`);
+  }
+}
+
+export async function approveTaskRequest(
+  task: TaskItem,
+  adminUser: User,
+  adminMember: TeamMember,
+  override?: {
+    assigneeId?: string;
+    assigneeName?: string;
+    priority?: TaskPriority;
+    tatLabel?: string;
+    tatDeadlineMs?: number;
+  }
+): Promise<void> {
+  const now = Date.now();
+  const finalAssigneeId = override?.assigneeId || task.intendedAssigneeId;
+  const finalAssigneeName = (
+    override?.assigneeName ||
+    task.intendedAssigneeName ||
+    'Team Member'
+  ).slice(0, 100);
+
+  if (!finalAssigneeId) {
+    throw new Error('Cannot approve task without an intended assignee.');
+  }
+  await assertOperationalAssignee(finalAssigneeId);
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'tasks', task.id), {
+      status: 'approved',
+      approvalStatus: 'approved',
+      assigneeId: finalAssigneeId,
+      assigneeName: finalAssigneeName,
+      intendedAssigneeId: finalAssigneeId,
+      intendedAssigneeName: finalAssigneeName,
+      allottedByName: adminMember.name.slice(0, 100),
+      priority: normalizeTaskPriority(override?.priority || task.priority),
+      tatLabel: (override?.tatLabel || task.tatLabel).slice(0, 60),
+      tatDeadlineMs: override?.tatDeadlineMs || task.tatDeadlineMs,
+      reviewedByUid: adminUser.uid,
+      reviewedByName: adminMember.name.slice(0, 100),
+      reviewedAtMs: now,
+      rejectionReason: '',
+      updatedAt: serverTimestamp(),
+    });
+
+    addAuditLogToBatch(
+      batch,
+      {
+        taskId: task.id,
+        taskCode: task.taskCode,
+        taskTitle: task.title,
+        action: 'approved',
+        actorUid: adminUser.uid,
+        actorMemberId: adminMember.id,
+        actorName: adminMember.name,
+        actorRole: 'admin',
+        intendedAssigneeId: finalAssigneeId,
+        intendedAssigneeName: finalAssigneeName,
+        fromStatus: task.status,
+        toStatus: 'approved',
+        note: `Approved by ${adminMember.name} and assigned to ${finalAssigneeName}`,
+      },
+      now
+    );
+
+    addNotificationToBatch(
+      batch,
+      {
+        recipientMemberId: finalAssigneeId,
+        type: 'task_assigned',
+        taskId: task.id,
+        taskCode: task.taskCode,
+        title: `Task assigned: ${task.title}`,
+        message: `Approved by ${adminMember.name} (requested by ${task.requestedByName || task.allottedByName}). TAT: ${override?.tatLabel || task.tatLabel}.`,
+        actorName: adminMember.name,
+      },
+      now
+    );
+
+    if (
+      task.requestedByMemberId &&
+      task.requestedByMemberId !== adminMember.id &&
+      task.requestedByMemberId !== finalAssigneeId
+    ) {
+      addNotificationToBatch(
+        batch,
+        {
+          recipientMemberId: task.requestedByMemberId,
+          type: 'request_approved',
+          taskId: task.id,
+          taskCode: task.taskCode,
+          title: `Assignment approved: ${task.taskCode}`,
+          message: `${adminMember.name} approved "${task.title}" for ${finalAssigneeName}.`,
+          actorName: adminMember.name,
+        },
+        now
+      );
+    }
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `tasks/${task.id}`);
+  }
+}
+
+export async function rejectTaskRequest(
+  task: TaskItem,
+  adminUser: User,
+  adminMember: TeamMember,
+  rejectionReason: string
+): Promise<void> {
+  const now = Date.now();
+  const cleanReason = rejectionReason.trim().slice(0, 500);
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'tasks', task.id), {
+      status: 'rejected',
+      approvalStatus: 'rejected',
+      assigneeId: '',
+      assigneeName: '',
+      reviewedByUid: adminUser.uid,
+      reviewedByName: adminMember.name.slice(0, 100),
+      reviewedAtMs: now,
+      rejectionReason: cleanReason,
+      updatedAt: serverTimestamp(),
+    });
+
+    addAuditLogToBatch(
+      batch,
+      {
+        taskId: task.id,
+        taskCode: task.taskCode,
+        taskTitle: task.title,
+        action: 'rejected',
+        actorUid: adminUser.uid,
+        actorMemberId: adminMember.id,
+        actorName: adminMember.name,
+        actorRole: 'admin',
+        intendedAssigneeId: task.intendedAssigneeId,
+        intendedAssigneeName: task.intendedAssigneeName,
+        fromStatus: task.status,
+        toStatus: 'rejected',
+        note: cleanReason
+          ? `Rejected by ${adminMember.name}: ${cleanReason}`
+          : `Rejected by ${adminMember.name}`,
+      },
+      now
+    );
+
+    if (task.requestedByMemberId && task.requestedByMemberId !== adminMember.id) {
+      addNotificationToBatch(
+        batch,
+        {
+          recipientMemberId: task.requestedByMemberId,
+          type: 'request_rejected',
+          taskId: task.id,
+          taskCode: task.taskCode,
+          title: `Assignment rejected: ${task.taskCode}`,
+          message: cleanReason
+            ? `${adminMember.name} rejected "${task.title}": ${cleanReason}`
+            : `${adminMember.name} rejected assignment request "${task.title}".`,
+          actorName: adminMember.name,
+        },
+        now
+      );
+    }
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `tasks/${task.id}`);
+  }
+}
+
+export async function updateTaskDoc(
+  taskId: string,
+  patch: Partial<{
+    title: string;
+    description: string;
+    taskType: TaskType;
+    source: TaskSource;
+    priority: TaskPriority;
+    status: TaskStatus;
+    assigneeId: string;
+    assigneeName: string;
+    intendedAssigneeId: string;
+    intendedAssigneeName: string;
+    tatLabel: string;
+    tatDeadlineMs: number;
+    updateNote: string;
+    delayReason: string;
+    improvementNote: string;
+    completedAtMs: number;
+  }>,
+  auditContext?: {
+    task: TaskItem;
+    actorUid: string;
+    actorMemberId: string;
+    actorName: string;
+    actorRole: UserRole;
+    adminMemberId?: string;
+  }
+): Promise<void> {
+  if (auditContext && isReadOnlyRole(auditContext.actorRole)) {
+    throw new Error('Manager and Director accounts have view-only access and cannot modify tasks.');
+  }
+  if (typeof patch.assigneeId === 'string' && patch.assigneeId) {
+    await assertOperationalAssignee(patch.assigneeId);
+  }
+  if (typeof patch.intendedAssigneeId === 'string' && patch.intendedAssigneeId) {
+    await assertOperationalAssignee(patch.intendedAssigneeId);
+  }
+
+  const sanitized: Record<string, unknown> = { ...patch };
+  if (patch.priority !== undefined) {
+    sanitized.priority = normalizeTaskPriority(patch.priority);
+  }
+  if (typeof patch.title === 'string') {
+    sanitized.title = patch.title.trim().slice(0, 200);
+  }
+  if (typeof patch.description === 'string') {
+    sanitized.description = patch.description.trim().slice(0, 1000);
+  }
+  if (typeof patch.assigneeName === 'string') {
+    sanitized.assigneeName = patch.assigneeName.trim().slice(0, 100) || 'Team Member';
+  }
+  if (typeof patch.intendedAssigneeName === 'string') {
+    sanitized.intendedAssigneeName =
+      patch.intendedAssigneeName.trim().slice(0, 100) || 'Team Member';
+  }
+  if (typeof patch.tatLabel === 'string') {
+    sanitized.tatLabel = patch.tatLabel.trim().slice(0, 60) || 'Custom TAT';
+  }
+  if (typeof patch.updateNote === 'string') {
+    sanitized.updateNote = patch.updateNote.trim().slice(0, 500);
+  }
+  if (typeof patch.delayReason === 'string') {
+    sanitized.delayReason = patch.delayReason.trim().slice(0, 200);
+  }
+  if (typeof patch.improvementNote === 'string') {
+    sanitized.improvementNote = patch.improvementNote.trim().slice(0, 500);
+  }
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'tasks', taskId), {
+      ...sanitized,
+      updatedAt: serverTimestamp(),
+    });
+
+    if (auditContext) {
+      const { task, actorUid, actorMemberId, actorName, actorRole } = auditContext;
+      const targetAdminMemberId = auditContext.adminMemberId || DEFAULT_ADMIN_MEMBER_ID;
+      const now = Date.now();
+      const targetAssigneeId = String(
+        sanitized.assigneeId || task.assigneeId || task.intendedAssigneeId
+      );
+      const targetAssigneeName = String(
+        sanitized.assigneeName || task.assigneeName || task.intendedAssigneeName
+      );
+      const nextTitle = String(sanitized.title || task.title);
+
+      if (patch.status && patch.status !== task.status) {
+        const isCompleted = patch.status === 'completed';
+        const action: AuditAction = isCompleted
+          ? 'task_completed'
+          : patch.status === 'cancelled'
+            ? 'cancelled'
+            : 'status_changed';
+
+        addAuditLogToBatch(
+          batch,
+          {
+            taskId,
+            taskCode: task.taskCode,
+            taskTitle: nextTitle,
+            action,
+            actorUid,
+            actorMemberId,
+            actorName,
+            actorRole,
+            intendedAssigneeId: targetAssigneeId,
+            intendedAssigneeName: targetAssigneeName,
+            fromStatus: task.status,
+            toStatus: patch.status,
+            note: isCompleted
+              ? `Task marked completed by ${actorName}`
+              : `Status changed from ${task.status.replace('_', ' ')} to ${patch.status.replace('_', ' ')}`,
+          },
+          now
+        );
+
+        if (isCompleted && actorMemberId !== targetAdminMemberId) {
+          addNotificationToBatch(
+            batch,
+            {
+              recipientMemberId: targetAdminMemberId,
+              type: 'task_completed',
+              taskId,
+              taskCode: task.taskCode,
+              title: `Task completed: ${nextTitle}`,
+              message: `${actorName} completed ${task.taskCode} (${task.tatLabel}).`,
+              actorName,
+            },
+            now
+          );
+        }
+      }
+
+      if (
+        typeof patch.tatDeadlineMs === 'number' &&
+        patch.tatDeadlineMs > 0 &&
+        Math.abs(patch.tatDeadlineMs - task.tatDeadlineMs) >= 60000
+      ) {
+        addAuditLogToBatch(
+          batch,
+          {
+            taskId,
+            taskCode: task.taskCode,
+            taskTitle: nextTitle,
+            action: 'deadline_changed',
+            actorUid,
+            actorMemberId,
+            actorName,
+            actorRole,
+            intendedAssigneeId: targetAssigneeId,
+            intendedAssigneeName: targetAssigneeName,
+            fromStatus: formatDeadline(task.tatDeadlineMs),
+            toStatus: formatDeadline(patch.tatDeadlineMs),
+            note: `Deadline updated from ${formatDeadline(task.tatDeadlineMs)} to ${formatDeadline(patch.tatDeadlineMs)} (${String(sanitized.tatLabel || task.tatLabel)})`,
+          },
+          now + 1
+        );
+      }
+
+      if (patch.assigneeId && patch.assigneeId !== task.assigneeId) {
+        addAuditLogToBatch(
+          batch,
+          {
+            taskId,
+            taskCode: task.taskCode,
+            taskTitle: nextTitle,
+            action: 'reassigned',
+            actorUid,
+            actorMemberId,
+            actorName,
+            actorRole,
+            intendedAssigneeId: patch.assigneeId,
+            intendedAssigneeName: String(sanitized.assigneeName || ''),
+            fromStatus: task.status,
+            toStatus: String(patch.status || task.status),
+            note: `Reassigned from ${task.assigneeName || 'Unassigned'} to ${String(sanitized.assigneeName || patch.assigneeId)}`,
+          },
+          now + 2
+        );
+      }
+    }
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `tasks/${taskId}`);
+  }
+}
+
+export async function cancelPendingRequest(
+  task: TaskItem,
+  actorUid: string,
+  actorMember: TeamMember
+): Promise<void> {
+  const now = Date.now();
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'tasks', task.id), {
+      status: 'cancelled',
+      updatedAt: serverTimestamp(),
+    });
+    addAuditLogToBatch(
+      batch,
+      {
+        taskId: task.id,
+        taskCode: task.taskCode,
+        taskTitle: task.title,
+        action: 'cancelled',
+        actorUid,
+        actorMemberId: actorMember.id,
+        actorName: actorMember.name,
+        actorRole: actorMember.role,
+        intendedAssigneeId: task.intendedAssigneeId,
+        intendedAssigneeName: task.intendedAssigneeName,
+        fromStatus: task.status,
+        toStatus: 'cancelled',
+        note: `Withdrawn / cancelled by ${actorMember.name}`,
+      },
+      now
+    );
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `tasks/${task.id}`);
+  }
+}
+
+export async function deleteTaskDoc(taskId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'tasks', taskId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `tasks/${taskId}`);
+  }
+}
+
+export async function markNotificationRead(notificationId: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'notifications', notificationId), { read: true });
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `notifications/${notificationId}`
+    );
+  }
+}
+
+export async function markAllNotificationsRead(
+  notifications: AppNotification[]
+): Promise<void> {
+  const unread = notifications.filter((n) => !n.read);
+  if (unread.length === 0) return;
+  try {
+    const batch = writeBatch(db);
+    unread.forEach((n) => {
+      batch.update(doc(db, 'notifications', n.id), { read: true });
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, 'notifications');
+  }
+}
+
+export async function createIncomingRequest(input: {
+  externalTicketId: string;
+  sourceSystem: 'hoora_launchpad' | 'google_sheets';
+  title: string;
+  description: string;
+  requesterName: string;
+  requesterTeam: string;
+  priority: TaskPriority;
+  ticketUrl: string;
+  suggestedTaskType: TaskType;
+  suggestedTatLabel: string;
+  createdByUid: string;
+}): Promise<{ id: string; deduplicated: boolean }> {
+  const safeSlug = input.externalTicketId
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .slice(0, 96);
+  const id = `lp_${safeSlug || Date.now().toString(36)}`;
+  const now = Date.now();
+
+  try {
+    const ref = doc(db, 'incomingRequests', id);
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      return { id, deduplicated: true };
+    }
+
+    await setDoc(ref, {
+      workspaceId: WORKSPACE_ID,
+      externalTicketId: input.externalTicketId.trim().slice(0, 128),
+      sourceSystem: input.sourceSystem,
+      title: input.title.trim().slice(0, 200),
+      description: input.description.trim().slice(0, 1000),
+      requesterName: input.requesterName.trim().slice(0, 100) || 'Launchpad Requester',
+      requesterTeam: input.requesterTeam.trim().slice(0, 100) || 'Operations',
+      priority: normalizeTaskPriority(input.priority),
+      ticketUrl: input.ticketUrl.trim().slice(0, 500),
+      suggestedTaskType: input.suggestedTaskType || 'regular',
+      suggestedTatLabel: input.suggestedTatLabel.trim().slice(0, 60) || '4 Hours',
+      status: 'new',
+      convertedTaskId: '',
+      createdByUid: input.createdByUid,
+      createdAtMs: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return { id, deduplicated: false };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `incomingRequests/${id}`);
+  }
+}
+
+export async function updateIncomingRequestStatus(
+  requestId: string,
+  status: 'converted' | 'dismissed',
+  convertedTaskId = ''
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'incomingRequests', requestId), {
+      status,
+      convertedTaskId,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `incomingRequests/${requestId}`
+    );
+  }
+}
+
+export function subscribeWorkspaceSettings(
+  onData: (settings: WorkspaceSettings) => void,
+  onError?: (message: string) => void
+): () => void {
+  const ref = doc(db, 'workspaceSettings', WORKSPACE_ID);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        onData(DEFAULT_WORKSPACE_SETTINGS);
+        return;
+      }
+      const d = snap.data();
+      onData({
+        workspaceId: WORKSPACE_ID,
+        warningMinutesBeforeDeadline: Number(
+          d.warningMinutesBeforeDeadline ||
+            DEFAULT_WORKSPACE_SETTINGS.warningMinutesBeforeDeadline
+        ),
+        escalationHoursOverdue: Number(
+          d.escalationHoursOverdue ||
+            DEFAULT_WORKSPACE_SETTINGS.escalationHoursOverdue
+        ),
+        enableTatNotifications:
+          typeof d.enableTatNotifications === 'boolean'
+            ? d.enableTatNotifications
+            : true,
+        enableEscalationAlerts:
+          typeof d.enableEscalationAlerts === 'boolean'
+            ? d.enableEscalationAlerts
+            : true,
+        escalateHighPriorityOnly:
+          typeof d.escalateHighPriorityOnly === 'boolean'
+            ? d.escalateHighPriorityOnly
+            : true,
+        updatedByName: String(d.updatedByName || 'Admin'),
+        updatedAtMs: toMillis(d.updatedAt),
+      });
+    },
+    (error) => {
+      logFirestoreListenerError(
+        error,
+        OperationType.GET,
+        `workspaceSettings/${WORKSPACE_ID}`,
+        onError
+      );
+    }
+  );
+}
+
+export async function saveWorkspaceSettings(
+  settings: Omit<WorkspaceSettings, 'workspaceId' | 'updatedAtMs'>
+): Promise<void> {
+  try {
+    await setDoc(doc(db, 'workspaceSettings', WORKSPACE_ID), {
+      workspaceId: WORKSPACE_ID,
+      warningMinutesBeforeDeadline: Math.min(
+        1440,
+        Math.max(5, Math.round(settings.warningMinutesBeforeDeadline))
+      ),
+      escalationHoursOverdue: Math.min(
+        168,
+        Math.max(1, Math.round(settings.escalationHoursOverdue))
+      ),
+      enableTatNotifications: settings.enableTatNotifications,
+      enableEscalationAlerts: settings.enableEscalationAlerts,
+      escalateHighPriorityOnly: settings.escalateHighPriorityOnly,
+      updatedByName: settings.updatedByName.trim().slice(0, 100) || 'Admin',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `workspaceSettings/${WORKSPACE_ID}`);
+  }
+}
+
+export function subscribeSyncLogs(
+  onData: (logs: IntegrationSyncLog[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  const q = query(
+    collection(db, 'syncLogs'),
+    where('workspaceId', '==', WORKSPACE_ID),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: IntegrationSyncLog[] = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          workspaceId: String(data.workspaceId),
+          sourceSystem:
+            (data.sourceSystem as IntegrationSyncLog['sourceSystem']) ||
+            'hoora_launchpad',
+          direction:
+            (data.direction as IntegrationSyncLog['direction']) ||
+            'inbound_webhook',
+          status: (data.status as IntegrationSyncLog['status']) || 'success',
+          processedCount: Number(data.processedCount || 0),
+          duplicateCount: Number(data.duplicateCount || 0),
+          errorMessage: String(data.errorMessage || ''),
+          payloadSnapshot: String(data.payloadSnapshot || ''),
+          retryCount: Number(data.retryCount || 0),
+          actorUid: String(data.actorUid || ''),
+          actorName: String(data.actorName || ''),
+          createdAtMs: Number(data.createdAtMs || toMillis(data.createdAt)),
+          updatedAtMs: toMillis(data.updatedAt),
+        };
+      });
+      list.sort((a, b) => b.createdAtMs - a.createdAtMs);
+      onData(list);
+    },
+    (error) => {
+      logFirestoreListenerError(error, OperationType.LIST, 'syncLogs', onError);
+    }
+  );
+}
+
+export async function recordSyncLog(input: {
+  sourceSystem: IntegrationSyncLog['sourceSystem'];
+  direction: IntegrationSyncLog['direction'];
+  status: IntegrationSyncLog['status'];
+  processedCount: number;
+  duplicateCount: number;
+  errorMessage: string;
+  payloadSnapshot: string;
+  actorUid: string;
+  actorName: string;
+}): Promise<string> {
+  const id = makeDocId('sync');
+  const now = Date.now();
+  try {
+    await setDoc(doc(db, 'syncLogs', id), {
+      workspaceId: WORKSPACE_ID,
+      sourceSystem: input.sourceSystem,
+      direction: input.direction,
+      status: input.status,
+      processedCount: Math.max(0, input.processedCount),
+      duplicateCount: Math.max(0, input.duplicateCount),
+      errorMessage: input.errorMessage.slice(0, 500),
+      payloadSnapshot: input.payloadSnapshot.slice(0, 4000),
+      retryCount: 0,
+      actorUid: input.actorUid,
+      actorName: input.actorName.slice(0, 100) || 'Team Member',
+      createdAtMs: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    console.warn('Unable to record sync log:', error);
+  }
+  return id;
+}
+
+export async function updateSyncLogRetry(
+  log: IntegrationSyncLog,
+  patch: {
+    status: IntegrationSyncLog['status'];
+    processedCount: number;
+    duplicateCount: number;
+    errorMessage: string;
+  }
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'syncLogs', log.id), {
+      status: patch.status,
+      processedCount: Math.max(0, patch.processedCount),
+      duplicateCount: Math.max(0, patch.duplicateCount),
+      errorMessage: patch.errorMessage.slice(0, 500),
+      retryCount: (log.retryCount || 0) + 1,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `syncLogs/${log.id}`);
+  }
+}
+
+export async function syncAutomaticTatAlerts(
+  tasks: TaskItem[],
+  settings: WorkspaceSettings,
+  currentMemberId: string,
+  isAdmin: boolean,
+  isReadOnly: boolean,
+  checkedAlertIds: Set<string>,
+  adminMemberId = DEFAULT_ADMIN_MEMBER_ID,
+  existingNotificationIds?: Set<string>
+): Promise<void> {
+  if (isReadOnly || !settings.enableTatNotifications || !currentMemberId) return;
+
+  const now = Date.now();
+  const pendingWrites: Array<{
+    docId: string;
+    recipientMemberId: string;
+    type: NotificationType;
+    task: TaskItem;
+    title: string;
+    message: string;
+  }> = [];
+
+  for (const task of tasks) {
+    if (!task.assigneeId) continue;
+    const isMyTask = task.assigneeId === currentMemberId;
+    if (!isAdmin && !isMyTask) continue;
+
+    if (
+      isTaskApproachingDeadline(
+        task,
+        settings.warningMinutesBeforeDeadline,
+        now
+      )
+    ) {
+      const remaining = formatDurationCompact(task.tatDeadlineMs - now);
+      const recipients = isAdmin
+        ? Array.from(new Set([task.assigneeId, adminMemberId]))
+        : [currentMemberId];
+
+      for (const recipientId of recipients) {
+        const docId = `notif_warn_${task.id}_${recipientId}`;
+        if (existingNotificationIds?.has(docId)) {
+          checkedAlertIds.add(docId);
+          continue;
+        }
+        if (!checkedAlertIds.has(docId)) {
+          pendingWrites.push({
+            docId,
+            recipientMemberId: recipientId,
+            type: 'deadline_approaching',
+            task,
+            title: `Deadline approaching: ${task.taskCode}`,
+            message: `"${task.title}" is due in ${remaining} (${task.assigneeName}).`,
+          });
+        }
+      }
+    }
+
+    if (isTaskOverdue(task, now)) {
+      const delay = formatDurationCompact(now - task.tatDeadlineMs);
+      const recipients = isAdmin
+        ? Array.from(new Set([task.assigneeId, adminMemberId]))
+        : [currentMemberId];
+
+      for (const recipientId of recipients) {
+        const docId = `notif_overdue_${task.id}_${recipientId}`;
+        if (existingNotificationIds?.has(docId)) {
+          checkedAlertIds.add(docId);
+          continue;
+        }
+        if (!checkedAlertIds.has(docId)) {
+          pendingWrites.push({
+            docId,
+            recipientMemberId: recipientId,
+            type: 'task_overdue',
+            task,
+            title: `TAT breached: ${task.taskCode}`,
+            message: `"${task.title}" (${task.assigneeName}) is ${delay} overdue.`,
+          });
+        }
+      }
+
+      if (isAdmin && isTaskEscalated(task, settings, now)) {
+        const docId = `notif_escalate_${task.id}_${adminMemberId}`;
+        if (existingNotificationIds?.has(docId)) {
+          checkedAlertIds.add(docId);
+        } else if (!checkedAlertIds.has(docId)) {
+          pendingWrites.push({
+            docId,
+            recipientMemberId: adminMemberId,
+            type: 'priority_escalated',
+            task,
+            title: `Escalation alert: ${task.taskCode}`,
+            message: `${task.priority.toUpperCase()} priority task "${task.title}" (${task.assigneeName}) exceeded escalation threshold (+${delay} overdue).`,
+          });
+        }
+      }
+    }
+  }
+
+  if (pendingWrites.length === 0) return;
+
+  const slice = pendingWrites.slice(0, 10);
+  for (const item of slice) {
+    checkedAlertIds.add(item.docId);
+    try {
+      const ref = doc(db, 'notifications', item.docId);
+      const existing = await getDoc(ref);
+      if (existing.exists()) continue;
+
+      await setDoc(ref, {
+        workspaceId: WORKSPACE_ID,
+        recipientMemberId: item.recipientMemberId,
+        type: item.type,
+        taskId: item.task.id,
+        taskCode: item.task.taskCode.slice(0, 32),
+        title: item.title.slice(0, 200),
+        message: item.message.slice(0, 500),
+        actorName: 'TAT Monitor',
+        read: false,
+        createdAtMs: now,
+        createdAt: serverTimestamp(),
+      });
+    } catch {
+      // Ignore transient rule/offline races without interrupting dashboard
+    }
+  }
+}
+
+export function isUserAdmin(user: User | null, link: UserLink | null): boolean {
+  return Boolean(user) && link?.role === 'admin';
+}
+
+export function isUserManager(user: User | null, link: UserLink | null): boolean {
+  if (!user || isUserAdmin(user, link)) return false;
+  return link?.role === 'manager';
+}
+
+export function isUserReadOnlyViewer(
+  user: User | null,
+  link: UserLink | null
+): boolean {
+  if (!user || isUserAdmin(user, link)) return false;
+  return isReadOnlyRole(link?.role);
+}
+
+export function getEffectiveRole(
+  user: User | null,
+  link: UserLink | null
+): UserRole {
+  if (isUserAdmin(user, link)) return 'admin';
+  if (isUserManager(user, link)) return 'manager';
+  return link?.role || 'resource';
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Hoora Technologies — Team Task & TAT Tracker",
+  "description": "Hoora Technologies team task management with Admin approval workflow, Resource self-tasks, TAT tracking, improvement metrics, Dark/Light themes, and Google Sheets & Hoora Launchpad integration readiness.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

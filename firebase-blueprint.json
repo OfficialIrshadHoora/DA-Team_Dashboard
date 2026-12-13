@@ -1,0 +1,362 @@
+{
+  "entities": {
+    "TeamMember": {
+      "title": "TeamMember",
+      "description": "Public workspace profile for an Admin, Director, Manager, Supervisor, or Resource at Hoora Technologies (no PII).",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["admin", "director", "manager", "supervisor", "resource"] },
+        "designation": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "linkedUid": { "type": "string", "maxLength": 128 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "name", "role", "designation", "linkedUid", "active", "createdAt", "updatedAt"]
+    },
+    "MemberContact": {
+      "title": "MemberContact",
+      "description": "Isolated PII contact email for a team member, readable only by Admin, read-only leadership, or the member themselves.",
+      "type": "object",
+      "properties": {
+        "memberId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "linkedUid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["memberId", "linkedUid", "email", "updatedAt"]
+    },
+    "UserLink": {
+      "title": "UserLink",
+      "description": "Trusted RBAC mapping from Firebase Auth UID to workspace role and memberId.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "memberId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "role": { "type": "string", "enum": ["admin", "director", "manager", "supervisor", "resource"] },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "inviteToken": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "workspaceId", "memberId", "role", "displayName", "createdAt", "updatedAt"]
+    },
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Single verified Admin UID record in Firestore.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "workspaceId", "email", "createdAt"]
+    },
+    "TeamInvitation": {
+      "title": "TeamInvitation",
+      "description": "Unique, time-limited, single-use invitation for onboarding a new Resource, Manager, or Director.",
+      "type": "object",
+      "properties": {
+        "token": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "memberId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "designation": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["resource", "manager", "director"] },
+        "status": { "type": "string", "enum": ["pending", "sent", "accepted", "expired", "revoked"] },
+        "invitedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "invitedByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "expiresAtMs": { "type": "number" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "sentAtMs": { "type": "number" },
+        "acceptedByUid": { "type": "string", "maxLength": 128 },
+        "acceptedAtMs": { "type": "number" },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "token", "workspaceId", "memberId", "name", "email", "designation", "role",
+        "status", "invitedByUid", "invitedByName", "expiresAtMs", "expiresAt",
+        "sentAtMs", "acceptedByUid", "acceptedAtMs", "createdAtMs", "createdAt", "updatedAt"
+      ]
+    },
+    "Task": {
+      "title": "Task",
+      "description": "Shared team task with Admin approval workflow, TAT deadline, status, priority (Low/Medium/High), improvement notes, and integration IDs.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "taskCode": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "taskType": { "type": "string", "enum": ["daily", "regular", "bigger"] },
+        "source": { "type": "string", "enum": ["allotted", "direct_team", "self_initiative"] },
+        "priority": { "type": "string", "enum": ["low", "medium", "high"] },
+        "status": {
+          "type": "string",
+          "enum": ["pending_approval", "approved", "allotted", "rejected", "in_progress", "pending", "completed", "cancelled"]
+        },
+        "approvalStatus": { "type": "string", "enum": ["not_required", "pending_approval", "approved", "rejected"] },
+        "assigneeId": { "type": "string", "maxLength": 128 },
+        "assigneeName": { "type": "string", "maxLength": 100 },
+        "intendedAssigneeId": { "type": "string", "maxLength": 128 },
+        "intendedAssigneeName": { "type": "string", "maxLength": 100 },
+        "allottedByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "requestedByUid": { "type": "string", "maxLength": 128 },
+        "requestedByMemberId": { "type": "string", "maxLength": 128 },
+        "requestedByName": { "type": "string", "maxLength": 100 },
+        "requestedByRole": { "type": "string", "enum": ["admin", "director", "manager", "supervisor", "resource"] },
+        "submittedAtMs": { "type": "number" },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "reviewedByName": { "type": "string", "maxLength": 100 },
+        "reviewedAtMs": { "type": "number" },
+        "rejectionReason": { "type": "string", "maxLength": 500 },
+        "tatLabel": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "tatDeadlineMs": { "type": "number" },
+        "updateNote": { "type": "string", "maxLength": 500 },
+        "delayReason": { "type": "string", "maxLength": 200 },
+        "improvementNote": { "type": "string", "maxLength": 500 },
+        "completedAtMs": { "type": "number" },
+        "externalSource": { "type": "string", "enum": ["none", "google_sheets", "hoora_launchpad"] },
+        "externalTicketId": { "type": "string", "maxLength": 128 },
+        "externalUrl": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "workspaceId",
+        "taskCode",
+        "title",
+        "description",
+        "taskType",
+        "source",
+        "status",
+        "assigneeId",
+        "assigneeName",
+        "allottedByName",
+        "createdByUid",
+        "tatLabel",
+        "tatDeadlineMs",
+        "updateNote",
+        "delayReason",
+        "improvementNote",
+        "completedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TaskAuditLog": {
+      "title": "TaskAuditLog",
+      "description": "Immutable chronological audit trail for tasks, deadlines, approvals, completions, and team role/invitation activity.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string" },
+        "taskId": { "type": "string" },
+        "taskCode": { "type": "string" },
+        "taskTitle": { "type": "string" },
+        "action": {
+          "type": "string",
+          "enum": [
+            "created_direct",
+            "submitted_for_approval",
+            "approved",
+            "rejected",
+            "status_changed",
+            "task_completed",
+            "deadline_changed",
+            "reassigned",
+            "cancelled",
+            "imported",
+            "member_added",
+            "role_changed",
+            "member_removed"
+          ]
+        },
+        "actorUid": { "type": "string" },
+        "actorMemberId": { "type": "string" },
+        "actorName": { "type": "string" },
+        "actorRole": { "type": "string", "enum": ["admin", "director", "manager", "supervisor", "resource"] },
+        "intendedAssigneeId": { "type": "string" },
+        "intendedAssigneeName": { "type": "string" },
+        "fromStatus": { "type": "string" },
+        "toStatus": { "type": "string" },
+        "note": { "type": "string" },
+        "timestampMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "taskId", "taskCode", "taskTitle", "action", "actorUid", "actorMemberId", "actorName", "actorRole", "intendedAssigneeId", "intendedAssigneeName", "fromStatus", "toStatus", "note", "timestampMs", "createdAt"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "Role-scoped notifications for approvals, task assignments, TAT alerts, completions, and team invitations.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string" },
+        "recipientMemberId": { "type": "string" },
+        "type": {
+          "type": "string",
+          "enum": [
+            "approval_requested",
+            "task_assigned",
+            "request_approved",
+            "request_rejected",
+            "deadline_approaching",
+            "task_overdue",
+            "task_completed",
+            "team_invitation",
+            "priority_escalated"
+          ]
+        },
+        "taskId": { "type": "string" },
+        "taskCode": { "type": "string" },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "actorName": { "type": "string" },
+        "read": { "type": "boolean" },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "recipientMemberId", "type", "taskId", "taskCode", "title", "message", "actorName", "read", "createdAtMs", "createdAt"]
+    },
+    "IncomingAnalyticsRequest": {
+      "title": "IncomingAnalyticsRequest",
+      "description": "Integration-ready queue for analytics tickets arriving from Hoora Launchpad webhooks or API sync.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string" },
+        "externalTicketId": { "type": "string" },
+        "sourceSystem": { "type": "string", "enum": ["hoora_launchpad", "google_sheets"] },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "requesterName": { "type": "string" },
+        "requesterTeam": { "type": "string" },
+        "priority": { "type": "string", "enum": ["low", "medium", "high"] },
+        "ticketUrl": { "type": "string" },
+        "suggestedTaskType": { "type": "string", "enum": ["daily", "regular", "bigger"] },
+        "suggestedTatLabel": { "type": "string" },
+        "status": { "type": "string", "enum": ["new", "converted", "dismissed"] },
+        "convertedTaskId": { "type": "string" },
+        "createdByUid": { "type": "string" },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "externalTicketId", "sourceSystem", "title", "description", "requesterName", "requesterTeam", "priority", "ticketUrl", "suggestedTaskType", "suggestedTatLabel", "status", "convertedTaskId", "createdByUid", "createdAtMs", "createdAt", "updatedAt"]
+    },
+    "WorkspaceSettings": {
+      "title": "WorkspaceSettings",
+      "description": "Admin-managed TAT threshold and priority escalation configuration.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string" },
+        "warningMinutesBeforeDeadline": { "type": "number" },
+        "escalationHoursOverdue": { "type": "number" },
+        "enableTatNotifications": { "type": "boolean" },
+        "enableEscalationAlerts": { "type": "boolean" },
+        "escalateHighPriorityOnly": { "type": "boolean" },
+        "updatedByName": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "workspaceId",
+        "warningMinutesBeforeDeadline",
+        "escalationHoursOverdue",
+        "enableTatNotifications",
+        "enableEscalationAlerts",
+        "escalateHighPriorityOnly",
+        "updatedByName",
+        "updatedAt"
+      ]
+    },
+    "IntegrationSyncLog": {
+      "title": "IntegrationSyncLog",
+      "description": "Synchronization audit and retry log for Hoora Launchpad and Google Sheets integrations.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string" },
+        "sourceSystem": { "type": "string", "enum": ["hoora_launchpad", "google_sheets"] },
+        "direction": { "type": "string", "enum": ["inbound_webhook", "sheet_import", "sheet_export"] },
+        "status": { "type": "string", "enum": ["success", "partial", "failed"] },
+        "processedCount": { "type": "number" },
+        "duplicateCount": { "type": "number" },
+        "errorMessage": { "type": "string" },
+        "payloadSnapshot": { "type": "string" },
+        "retryCount": { "type": "number" },
+        "actorUid": { "type": "string" },
+        "actorName": { "type": "string" },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "workspaceId",
+        "sourceSystem",
+        "direction",
+        "status",
+        "processedCount",
+        "duplicateCount",
+        "errorMessage",
+        "payloadSnapshot",
+        "retryCount",
+        "actorUid",
+        "actorName",
+        "createdAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/members/{memberId}": {
+      "schema": { "$ref": "#/entities/TeamMember" },
+      "description": "Public roster of Hoora Technologies team members."
+    },
+    "/memberContacts/{memberId}": {
+      "schema": { "$ref": "#/entities/MemberContact" },
+      "description": "PII-isolated email contacts for team members."
+    },
+    "/userLinks/{uid}": {
+      "schema": { "$ref": "#/entities/UserLink" },
+      "description": "RBAC mapping between Firebase Auth UID and workspace member role."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Single verified Workspace Admin registry."
+    },
+    "/invitations/{token}": {
+      "schema": { "$ref": "#/entities/TeamInvitation" },
+      "description": "Single-use, time-limited, email-verified invitations for onboarding new members."
+    },
+    "/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/Task" },
+      "description": "Shared team tasks with mandatory backend-enforced Admin approval for non-Admin assignments."
+    },
+    "/taskAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/TaskAuditLog" },
+      "description": "Immutable assignment, deadline, completion, team, and approval audit history."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/AppNotification" },
+      "description": "In-app assignment, approval, and deduplicated TAT alert notifications."
+    },
+    "/incomingRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/IncomingAnalyticsRequest" },
+      "description": "Hoora Launchpad integration-ready queue of incoming analytics requests."
+    },
+    "/workspaceSettings/{workspaceId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSettings" },
+      "description": "Admin-managed TAT threshold and priority escalation rules."
+    },
+    "/syncLogs/{logId}": {
+      "schema": { "$ref": "#/entities/IntegrationSyncLog" },
+      "description": "Synchronization audit and retry log for external integrations."
+    }
+  }
+}
