@@ -58,7 +58,7 @@
     },
     "TeamInvitation": {
       "title": "TeamInvitation",
-      "description": "Unique, time-limited, single-use invitation for onboarding a new Admin or Resource with an official @hoora.me email.",
+      "description": "Unique, time-limited, single-use invitation for onboarding a new Admin or Resource with a verified email.",
       "type": "object",
       "properties": {
         "token": { "type": "string", "minLength": 16, "maxLength": 128 },

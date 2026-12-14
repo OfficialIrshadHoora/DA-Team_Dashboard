@@ -17,6 +17,7 @@ import {
 import { TaskType, TeamMember, UserRole, WorkspaceView } from '../types';
 import {
   getInitials,
+  isSuperAdminEmail,
   TASK_TYPE_META,
   TASK_TYPE_ORDER,
 } from '../utils/taskHelpers';
@@ -486,7 +487,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     {currentDesignation}
                   </div>
                 )}
-                {currentEmail && (
+                {currentEmail && !isSuperAdminEmail(currentEmail) && (
                   <div
                     className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500 truncate"
                     title={currentEmail}

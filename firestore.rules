@@ -27,8 +27,11 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function isOfficialHooraEmail(email) {
-      return email is string && email.lower().matches('^[a-z0-9._%+\\-]+@hoora\\.me$');
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 3 &&
+        email.size() <= 200 &&
+        email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$');
     }
 
     function isNotSuperAdminDesignation(designation) {
@@ -145,7 +148,7 @@ service cloud.firestore {
       data.memberId is string && data.memberId.size() >= 1 && data.memberId.size() <= 128 &&
       data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
       data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
-      isOfficialHooraEmail(data.email) &&
+      isValidEmail(data.email) &&
       data.designation is string && data.designation.size() >= 1 && data.designation.size() <= 100 &&
       isNotSuperAdminDesignation(data.designation) &&
       data.role in ['admin', 'resource', 'manager', 'director'] &&
@@ -385,7 +388,13 @@ service cloud.firestore {
           existing().email.lower() == request.auth.token.email.lower()
         )
       );
-      allow list: if isAdmin() && resource.data.workspaceId == 'hoora-tech';
+      allow list: if isVerifiedUser() &&
+        resource.data.workspaceId == 'hoora-tech' && (
+          isAdmin() || (
+            request.auth.token.email is string &&
+            resource.data.email == request.auth.token.email.lower()
+          )
+        );
       allow create: if isValidId(token) && isAdmin() && isValidInvitation(incoming()) &&
         incoming().role in ['admin', 'resource'] &&
         incoming().token == token &&
@@ -408,7 +417,7 @@ service cloud.firestore {
             resource != null &&
             existing().workspaceId == 'hoora-tech' &&
             request.auth.token.email is string &&
-            isOfficialHooraEmail(request.auth.token.email) &&
+            isValidEmail(request.auth.token.email) &&
             existing().email.lower() == request.auth.token.email.lower() &&
             existing().status in ['pending', 'sent'] &&
             existing().expiresAt > request.time &&
@@ -489,18 +498,18 @@ service cloud.firestore {
       );
       allow create: if isValidId(memberId) && isValidContact(incoming()) &&
         incoming().updatedAt == request.time &&
-        isOfficialHooraEmail(incoming().email) &&
+        isValidEmail(incoming().email) &&
         isAdmin();
       allow update: if isValidId(memberId) && isValidContact(incoming()) &&
         incoming().updatedAt == request.time && (
           (
             isAdmin() &&
-            isOfficialHooraEmail(incoming().email)
+            isValidEmail(incoming().email)
           ) || (
             isVerifiedUser() &&
             existing().linkedUid == '' &&
             request.auth.token.email is string &&
-            isOfficialHooraEmail(request.auth.token.email) &&
+            isValidEmail(request.auth.token.email) &&
             existing().email.lower() == request.auth.token.email.lower() &&
             existsAfter(/databases/$(database)/documents/userLinks/$(request.auth.uid)) &&
             getAfter(/databases/$(database)/documents/userLinks/$(request.auth.uid)).data.memberId == memberId &&
@@ -531,7 +540,7 @@ service cloud.firestore {
           ) || (
             request.auth.uid == uid &&
             request.auth.token.email is string &&
-            isOfficialHooraEmail(request.auth.token.email) &&
+            isValidEmail(request.auth.token.email) &&
             'inviteToken' in incoming() &&
             isValidId(incoming().inviteToken) &&
             exists(/databases/$(database)/documents/invitations/$(incoming().inviteToken)) &&
@@ -550,9 +559,17 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         isAdmin() &&
-        incoming().role in ['admin', 'resource'] &&
-        existing().memberId != 'mem_irshad' &&
-        (uid != request.auth.uid || incoming().role == existing().role);
+        incoming().role in ['admin', 'resource'] && (
+          (
+            existing().memberId != 'mem_irshad' &&
+            (uid != request.auth.uid || incoming().role == existing().role)
+          ) || (
+            isAdminEmail() &&
+            uid == request.auth.uid &&
+            incoming().role == 'admin' &&
+            incoming().memberId == 'mem_irshad'
+          )
+        );
       allow delete: if isValidId(uid) &&
         isAdmin() &&
         uid != request.auth.uid &&

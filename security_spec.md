@@ -3,15 +3,14 @@
 ## 1. Data Invariants
 1. All documents belong to `workspaceId == 'hoora-tech'` and use valid alphanumeric/dash/underscore IDs (`isValidId`).
 2. **Single Super Admin & Multi-Admin Governance**:
-   - There is strictly **1 Super Admin** (`mem_irshad`, official profile email `md.irshad@hoora.me`), which cannot be duplicated, demoted, or removed.
+   - There is strictly **1 Super Admin** profile (`mem_irshad`), internally authorized for both `irshad.hoora@gmail.com` and `md.irshad@hoora.me` (kept hidden from all user-facing UI), which cannot be duplicated, demoted, or removed.
    - Workspace Admin privileges belong to the Super Admin (`exists(/admins/{uid})` or bootstrap allowlist) and verified team Admins (`/userLinks/{uid}` with `role == 'admin'`).
    - Only existing Admins can invite new Admins or Resources, toggle team member access between `admin` and `resource`, or remove non-Super-Admin team members.
    - Non-admins cannot create `/admins/{uid}`, self-assign `'admin'`, invite/remove team members, or alter roles.
-3. **Official `@hoora.me` Invitation-Only Onboarding (Zero Self-Signup)**:
+3. **Invitation-Only Onboarding (Zero Self-Signup)**:
    - Uninvited authenticated users cannot self-register, list workspace members, or create `/userLinks/{uid}` or `/members/{memberId}`.
-   - All invited team members and member contact records must use an official `@hoora.me` email address (`name@hoora.me`).
-   - Admins issue unique, single-use, time-limited, email-verified invitations in `/invitations/{token}` strictly for roles `['admin', 'resource']`.
-   - Accepting an invitation atomically verifies `request.auth.token.email_verified == true`, official `@hoora.me` email, exact email match, `status in ['pending', 'sent']`, `expiresAt > request.time`, transitions the invitation to `accepted`, links/activates the pre-created `/members/{memberId}` and `/memberContacts/{memberId}`, and creates `/userLinks/{uid}` with the invitation's fixed role.
+   - Admins issue unique, single-use, time-limited, email-verified invitations in `/invitations/{token}` strictly for roles `['admin', 'resource']` using any valid email address.
+   - Accepting an invitation atomically verifies `request.auth.token.email_verified == true`, exact email match, `status in ['pending', 'sent']`, `expiresAt > request.time`, transitions the invitation to `accepted`, links/activates the pre-created `/members/{memberId}` and `/memberContacts/{memberId}`, and creates `/userLinks/{uid}` with the invitation's fixed role.
 4. **Mandatory Admin Approval Workflow (Backend Enforced)**:
    - Only `Admin` can directly assign tasks to operational team members (`memberId != 'mem_irshad'`) with an immediate active status (`approved` / `allotted` / `in_progress` / `pending` / `completed`).
    - Non-Admin `Resource` users creating a task for another operational team member MUST submit it with `status == 'pending_approval'`, `approvalStatus == 'pending_approval'`, `assigneeId == ''`, `assigneeName == ''`, `intendedAssigneeId` pointing to a valid operational member, `requestedByUid == request.auth.uid`, and `reviewedByUid == ''` / `reviewedAtMs == 0`.

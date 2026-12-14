@@ -35,7 +35,7 @@ function getAdminEmailAllowlist(): Set<string> {
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean);
   const defaults = ['irshad.hoora@gmail.com', 'md.irshad@hoora.me'];
-  return new Set(configured.length > 0 ? configured : defaults);
+  return new Set([...defaults, ...configured]);
 }
 
 interface VerifiedFirebaseUser {

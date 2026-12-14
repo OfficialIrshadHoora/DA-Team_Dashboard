@@ -16,7 +16,8 @@ import {
   formatTimestamp,
   getEffectiveInvitationStatus,
   getInitials,
-  isOfficialHooraEmail,
+  isSuperAdminEmail,
+  isValidEmail,
   PRIMARY_ADMIN_MEMBER_ID,
   ROLE_META,
   SELECTABLE_TEAM_ROLES,
@@ -108,8 +109,12 @@ export const TeamModal: React.FC<TeamModalProps> = ({
     const cleanEmail = email.trim().toLowerCase();
     const cleanDesignation = designation.trim() || 'Data Analyst';
     if (!name.trim() || !cleanEmail) return;
-    if (!isOfficialHooraEmail(cleanEmail)) {
-      setEmailError('Use an official @hoora.me email address (e.g. name@hoora.me).');
+    if (!isValidEmail(cleanEmail)) {
+      setEmailError('Enter a valid email address.');
+      return;
+    }
+    if (isSuperAdminEmail(cleanEmail)) {
+      setEmailError('This email address is reserved for the Super Admin account.');
       return;
     }
     if (/super\s*admin/i.test(cleanDesignation)) {
@@ -148,7 +153,7 @@ export const TeamModal: React.FC<TeamModalProps> = ({
               Team Access &amp; Invitations
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Invite members with Admin or Resource access using official @hoora.me emails (name@hoora.me).
+              Invite members with Admin or Resource access via single-use, email-verified links.
             </p>
           </div>
           <button
@@ -214,7 +219,7 @@ export const TeamModal: React.FC<TeamModalProps> = ({
                       setEmail(e.target.value);
                       if (emailError) setEmailError(null);
                     }}
-                    placeholder="Enter official @hoora.me email (e.g. name@hoora.me)"
+                    placeholder="Enter Google email address (e.g. name@gmail.com)"
                     className={`flex-1 px-3 py-2 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border rounded-md focus:outline-none ${
                       emailError
                         ? 'border-red-500 focus:border-red-500'
@@ -234,7 +239,7 @@ export const TeamModal: React.FC<TeamModalProps> = ({
                   <p className="text-xs text-red-600 dark:text-red-400">{emailError}</p>
                 ) : (
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Official company emails only (<span className="font-mono">name@hoora.me</span>). Only 1 Super Admin is permitted.
+                    Any valid Google-authenticated email address is supported. Only 1 Super Admin is permitted.
                   </p>
                 )}
               </div>
@@ -300,7 +305,8 @@ export const TeamModal: React.FC<TeamModalProps> = ({
                           </span>
                         </div>
                         <div className="text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                          {inv.email} · {ROLE_META[inv.role]?.label} · Expires{' '}
+                          {!isSuperAdminEmail(inv.email) ? `${inv.email} · ` : ''}
+                          {ROLE_META[inv.role]?.label} · Expires{' '}
                           {formatTimestamp(inv.expiresAtMs)}
                         </div>
                       </div>
@@ -378,7 +384,9 @@ export const TeamModal: React.FC<TeamModalProps> = ({
                         </div>
                         <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
                           {isSuperAdmin ? 'Super Admin' : m.designation}
-                          {m.email ? ` · ${m.email}` : ''}
+                          {!isSuperAdmin && m.email && !isSuperAdminEmail(m.email)
+                            ? ` · ${m.email}`
+                            : ''}
                           {!m.linkedUid ? ' · Awaiting activation' : ''}
                         </div>
                       </div>

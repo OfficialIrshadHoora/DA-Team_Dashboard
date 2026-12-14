@@ -32,8 +32,30 @@ export const REMOVED_LEGACY_MEMBER_NAMES = new Set([
 export const PRIMARY_ADMIN_MEMBER_ID = 'mem_irshad';
 export const SUPER_ADMIN_MEMBER_ID = PRIMARY_ADMIN_MEMBER_ID;
 export const SUPER_ADMIN_OFFICIAL_EMAIL = 'md.irshad@hoora.me';
+export const SUPER_ADMIN_AUTH_EMAILS = [
+  'irshad.hoora@gmail.com',
+  'md.irshad@hoora.me',
+] as const;
 export const SUPER_ADMIN_DESIGNATION = 'Super Admin';
-export const OFFICIAL_EMAIL_DOMAIN = '@hoora.me';
+
+export function isSuperAdminEmail(email?: string | null): boolean {
+  const clean = (email || '').trim().toLowerCase();
+  return (SUPER_ADMIN_AUTH_EMAILS as readonly string[]).includes(clean);
+}
+
+export function sanitizeDisplayEmail(email?: string | null): string | undefined {
+  if (!email) return undefined;
+  return isSuperAdminEmail(email) ? undefined : email;
+}
+
+export function isValidEmail(email?: string | null): boolean {
+  const clean = (email || '').trim().toLowerCase();
+  return (
+    clean.length >= 3 &&
+    clean.length <= 200 &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)
+  );
+}
 
 export function isOfficialHooraEmail(email?: string | null): boolean {
   const clean = (email || '').trim().toLowerCase();

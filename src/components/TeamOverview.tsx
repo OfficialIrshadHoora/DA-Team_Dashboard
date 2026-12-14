@@ -8,6 +8,7 @@ import {
   getEffectiveInvitationStatus,
   getInitials,
   isOperationalResourceMember,
+  isSuperAdminEmail,
   PRIMARY_ADMIN_MEMBER_ID,
   ROLE_META,
   sortTasks,
@@ -141,7 +142,12 @@ export const TeamOverview: React.FC<TeamOverviewProps> = ({
                               </div>
                               <div className="text-xs text-slate-500 dark:text-slate-400">
                                 {member.designation}
-                                {isAdmin && member.email ? ` · ${member.email}` : ''}
+                                {isAdmin &&
+                                member.id !== PRIMARY_ADMIN_MEMBER_ID &&
+                                member.email &&
+                                !isSuperAdminEmail(member.email)
+                                  ? ` · ${member.email}`
+                                  : ''}
                               </div>
                             </div>
                           </button>
@@ -156,7 +162,12 @@ export const TeamOverview: React.FC<TeamOverviewProps> = ({
                               </div>
                               <div className="text-xs text-slate-500 dark:text-slate-400">
                                 {member.designation}
-                                {isAdmin && member.email ? ` · ${member.email}` : ''}
+                                {isAdmin &&
+                                member.id !== PRIMARY_ADMIN_MEMBER_ID &&
+                                member.email &&
+                                !isSuperAdminEmail(member.email)
+                                  ? ` · ${member.email}`
+                                  : ''}
                               </div>
                             </div>
                           </div>
@@ -260,7 +271,8 @@ export const TeamOverview: React.FC<TeamOverviewProps> = ({
                       {inv.name}
                     </span>{' '}
                     <span className="text-slate-500 dark:text-slate-400">
-                      ({inv.email}) · {ROLE_META[inv.role]?.label} ·{' '}
+                      {!isSuperAdminEmail(inv.email) ? `(${inv.email}) · ` : ''}
+                      {ROLE_META[inv.role]?.label} ·{' '}
                       <span className="capitalize">{status}</span> · Expires{' '}
                       {formatTimestamp(inv.expiresAtMs)}
                     </span>

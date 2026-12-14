@@ -49,11 +49,12 @@ import {
   formatDurationCompact,
   isLegacyRemovedMember,
   isNonOperationalRole,
-  isOfficialHooraEmail,
   isReadOnlyRole,
+  isSuperAdminEmail,
   isTaskApproachingDeadline,
   isTaskEscalated,
   isTaskOverdue,
+  isValidEmail,
   normalizeTaskPriority,
   ROLE_META,
   SUPER_ADMIN_DESIGNATION,
@@ -154,15 +155,15 @@ export async function checkAdminBootstrapEligibility(user: User): Promise<boolea
   }
 }
 
-function resolveSuperAdminOfficialEmail(userEmail?: string | null): string {
+function resolveSuperAdminInternalEmail(userEmail?: string | null): string {
   const clean = (userEmail || '').trim().toLowerCase();
-  return isOfficialHooraEmail(clean) ? clean : SUPER_ADMIN_OFFICIAL_EMAIL;
+  return isValidEmail(clean) ? clean : SUPER_ADMIN_OFFICIAL_EMAIL;
 }
 
 export async function syncSuperAdminProfile(user: User): Promise<void> {
   const memberRef = doc(db, 'members', DEFAULT_ADMIN_MEMBER_ID);
   const contactRef = doc(db, 'memberContacts', DEFAULT_ADMIN_MEMBER_ID);
-  const targetEmail = resolveSuperAdminOfficialEmail(user.email);
+  const targetEmail = resolveSuperAdminInternalEmail(user.email);
 
   try {
     const memberSnap = await getDoc(memberRef);
@@ -187,8 +188,8 @@ export async function syncSuperAdminProfile(user: User): Promise<void> {
     const contactSnap = await getDoc(contactRef);
     if (
       !contactSnap.exists() ||
-      !isOfficialHooraEmail(String(contactSnap.data().email || '')) ||
-      contactSnap.data().linkedUid !== user.uid
+      contactSnap.data().linkedUid !== user.uid ||
+      !isValidEmail(String(contactSnap.data().email || ''))
     ) {
       await setDoc(contactRef, {
         memberId: DEFAULT_ADMIN_MEMBER_ID,
@@ -207,7 +208,7 @@ export async function ensureAdminSetup(user: User): Promise<UserLink> {
   const displayName =
     (user.displayName || 'Workspace Super Admin').trim().slice(0, 100) ||
     'Workspace Super Admin';
-  const officialEmail = resolveSuperAdminOfficialEmail(user.email);
+  const officialEmail = resolveSuperAdminInternalEmail(user.email);
 
   // Ensure /admins/{uid} marker exists
   const adminRef = doc(db, 'admins', user.uid);
@@ -285,8 +286,9 @@ export async function ensureAdminSetup(user: User): Promise<UserLink> {
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-    } else if (existingLink.data().role !== 'admin') {
+    } else if (existingLink.data().role !== 'admin' || existingLink.data().memberId !== memberId) {
       await updateDoc(linkRef, {
+        memberId,
         role: 'admin',
         updatedAt: serverTimestamp(),
       });
@@ -398,11 +400,11 @@ export async function createInvitation(
   const safeRole: SelectableTeamRole =
     input.role === 'admin' ? 'admin' : 'resource';
 
-  if (!cleanName || !cleanEmail || !cleanEmail.includes('@')) {
-    throw new Error('A valid full name and official @hoora.me email address are required.');
+  if (!cleanName || !isValidEmail(cleanEmail)) {
+    throw new Error('A valid full name and email address are required.');
   }
-  if (!isOfficialHooraEmail(cleanEmail)) {
-    throw new Error('Only official @hoora.me email addresses (name@hoora.me) are allowed.');
+  if (isSuperAdminEmail(cleanEmail)) {
+    throw new Error('This email address is reserved for the Super Admin account.');
   }
   if (/super\s*admin/i.test(cleanDesignation)) {
     throw new Error('There can only be one Super Admin in the workspace.');
@@ -571,6 +573,59 @@ export async function revokeInvitation(
   }
 }
 
+function mapInvitationDoc(
+  id: string,
+  data: Record<string, unknown>
+): TeamInvitation {
+  return {
+    token: String(data.token || id),
+    workspaceId: String(data.workspaceId),
+    memberId: String(data.memberId),
+    name: String(data.name),
+    email: String(data.email),
+    designation: String(data.designation || 'Data Analyst'),
+    role: (data.role as SelectableTeamRole) || 'resource',
+    status: (data.status as InvitationStatus) || 'pending',
+    invitedByUid: String(data.invitedByUid || ''),
+    invitedByName: String(data.invitedByName || 'Admin'),
+    expiresAtMs: Number(data.expiresAtMs || 0),
+    sentAtMs: Number(data.sentAtMs || 0),
+    acceptedByUid: String(data.acceptedByUid || ''),
+    acceptedAtMs: Number(data.acceptedAtMs || 0),
+    createdAtMs: Number(data.createdAtMs || toMillis(data.createdAt)),
+    updatedAtMs: toMillis(data.updatedAt),
+  };
+}
+
+export async function fetchPendingInvitationForEmail(
+  email?: string | null
+): Promise<TeamInvitation | null> {
+  const cleanEmail = (email || '').trim().toLowerCase();
+  if (!isValidEmail(cleanEmail)) return null;
+  try {
+    const q = query(
+      collection(db, 'invitations'),
+      where('workspaceId', '==', WORKSPACE_ID),
+      where('email', '==', cleanEmail),
+      limit(10)
+    );
+    const snap = await getDocs(q);
+    if (snap.empty) return null;
+    const now = Date.now();
+    const active = snap.docs
+      .map((d) => mapInvitationDoc(d.id, d.data() as Record<string, unknown>))
+      .filter(
+        (inv) =>
+          (inv.status === 'pending' || inv.status === 'sent') &&
+          (inv.expiresAtMs === 0 || inv.expiresAtMs > now)
+      )
+      .sort((a, b) => b.createdAtMs - a.createdAtMs);
+    return active[0] || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchInvitationForUser(
   token: string
 ): Promise<{ invitation: TeamInvitation | null; errorReason?: string }> {
@@ -583,25 +638,7 @@ export async function fetchInvitationForUser(
     if (!snap.exists()) {
       return { invitation: null, errorReason: 'This invitation link does not exist or has expired.' };
     }
-    const data = snap.data();
-    const invite: TeamInvitation = {
-      token: String(data.token || snap.id),
-      workspaceId: String(data.workspaceId),
-      memberId: String(data.memberId),
-      name: String(data.name),
-      email: String(data.email),
-      designation: String(data.designation || 'Data Analyst'),
-      role: (data.role as SelectableTeamRole) || 'resource',
-      status: (data.status as InvitationStatus) || 'pending',
-      invitedByUid: String(data.invitedByUid || ''),
-      invitedByName: String(data.invitedByName || 'Admin'),
-      expiresAtMs: Number(data.expiresAtMs || 0),
-      sentAtMs: Number(data.sentAtMs || 0),
-      acceptedByUid: String(data.acceptedByUid || ''),
-      acceptedAtMs: Number(data.acceptedAtMs || 0),
-      createdAtMs: Number(data.createdAtMs || toMillis(data.createdAt)),
-      updatedAtMs: toMillis(data.updatedAt),
-    };
+    const invite = mapInvitationDoc(snap.id, snap.data() as Record<string, unknown>);
     return { invitation: invite };
   } catch {
     return {
@@ -616,11 +653,8 @@ export async function acceptInvitation(
   user: User,
   invite: TeamInvitation
 ): Promise<UserLink> {
-  if (!user.emailVerified || !user.email) {
-    throw new Error('A verified official @hoora.me Google account is required to accept an invitation.');
-  }
-  if (!isOfficialHooraEmail(user.email)) {
-    throw new Error('Only official @hoora.me email accounts (name@hoora.me) can accept workspace invitations.');
+  if (!user.emailVerified || !user.email || !isValidEmail(user.email)) {
+    throw new Error('A verified Google account email is required to accept an invitation.');
   }
   if (user.email.trim().toLowerCase() !== invite.email.trim().toLowerCase()) {
     throw new Error(`Please sign in with ${invite.email} to accept this invitation.`);
@@ -736,8 +770,10 @@ export function subscribeMemberContacts(
       const map: Record<string, string> = {};
       snap.docs.forEach((d) => {
         const data = d.data();
-        if (data.memberId && data.email) {
-          map[String(data.memberId)] = String(data.email);
+        const mId = String(data.memberId || '');
+        const email = String(data.email || '');
+        if (mId && email && mId !== DEFAULT_ADMIN_MEMBER_ID && !isSuperAdminEmail(email)) {
+          map[mId] = email;
         }
       });
       onData(map);

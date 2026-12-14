@@ -12,7 +12,7 @@ import { TeamInvitation } from '../types';
 import {
   formatTimestamp,
   getEffectiveInvitationStatus,
-  isOfficialHooraEmail,
+  isSuperAdminEmail,
   ROLE_META,
 } from '../utils/taskHelpers';
 
@@ -138,7 +138,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
               <strong className="font-semibold text-slate-700 dark:text-slate-300">
                 Admin:
               </strong>{' '}
-              md.irshad@hoora.me (allots tasks, sets TAT, manages team)
+              Workspace Super Admin (allots tasks, sets TAT, manages team)
             </p>
             <p>
               <strong className="font-semibold text-slate-700 dark:text-slate-300">
@@ -157,11 +157,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     const effectiveStatus = activeInvitation
       ? getEffectiveInvitationStatus(activeInvitation)
       : null;
-    const isOfficialAccount = isOfficialHooraEmail(user.email);
     const canAccept =
       Boolean(activeInvitation) &&
       (effectiveStatus === 'pending' || effectiveStatus === 'sent') &&
-      isOfficialAccount &&
       activeInvitation?.email.toLowerCase() === user.email?.toLowerCase();
 
     return (
@@ -189,12 +187,14 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             </button>
           </div>
 
-          <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
-            Signed in as{' '}
-            <strong className="text-slate-900 dark:text-slate-100">
-              {user.email}
-            </strong>
-          </div>
+          {!isSuperAdminEmail(user.email) && (
+            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
+              Signed in as{' '}
+              <strong className="text-slate-900 dark:text-slate-100">
+                {user.email}
+              </strong>
+            </div>
+          )}
 
           {(localError || inviteLookupError) && (
             <div className="p-3 rounded-md bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 flex items-start gap-2 text-xs text-red-700 dark:text-red-300">
@@ -277,15 +277,13 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 </button>
               ) : (
                 <p className="text-xs text-red-600 dark:text-red-400">
-                  {!isOfficialAccount
-                    ? 'Only official @hoora.me Google accounts (name@hoora.me) can accept workspace invitations.'
-                    : effectiveStatus === 'expired'
-                      ? 'This invitation has expired. Ask your Super Admin to issue a new invitation.'
-                      : effectiveStatus === 'revoked'
-                        ? 'This invitation has been revoked by the Super Admin.'
-                        : effectiveStatus === 'accepted'
-                          ? 'This invitation has already been used.'
-                          : `Sign in with ${activeInvitation.email} to accept this invitation.`}
+                  {effectiveStatus === 'expired'
+                    ? 'This invitation has expired. Ask your Super Admin to issue a new invitation.'
+                    : effectiveStatus === 'revoked'
+                      ? 'This invitation has been revoked by the Super Admin.'
+                      : effectiveStatus === 'accepted'
+                        ? 'This invitation has already been used.'
+                        : `Sign in with ${isSuperAdminEmail(activeInvitation.email) ? 'the authorized account' : activeInvitation.email} to accept this invitation.`}
                 </p>
               )}
             </div>
@@ -298,10 +296,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                     Invitation Required
                   </h2>
                   <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
-                    Workspace access is restricted to official{' '}
-                    <span className="font-mono font-medium">@hoora.me</span>{' '}
-                    accounts. Open the unique invitation link sent by the Super
-                    Admin, or paste your invitation link/token below.
+                    Workspace access is by invitation only. Open the unique
+                    invitation link sent by the Super Admin, or paste your
+                    invitation link/token below.
                   </p>
                 </div>
               </div>

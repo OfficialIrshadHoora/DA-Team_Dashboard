@@ -46,6 +46,7 @@ import {
   deleteTaskDoc,
   ensureAdminSetup,
   fetchInvitationForUser,
+  fetchPendingInvitationForEmail,
   fetchUserLink,
   getEffectiveRole,
   isUserAdmin,
@@ -106,12 +107,13 @@ import {
   getTaskStage,
   isLegacyRemovedMember,
   isOfficialTask,
+  isSuperAdminEmail,
   resolveHistoricalMemberName,
   ROLE_META,
+  sanitizeDisplayEmail,
   sortTasks,
   SUPER_ADMIN_DESIGNATION,
   SUPER_ADMIN_MEMBER_ID,
-  SUPER_ADMIN_OFFICIAL_EMAIL,
   TaskStageKey,
 } from './utils/taskHelpers';
 
@@ -247,11 +249,12 @@ export default function App() {
 
       try {
         let link = await fetchUserLink(firebaseUser.uid);
-        if (!link) {
-          const canBootstrapAdmin = await checkAdminBootstrapEligibility(firebaseUser);
-          if (canBootstrapAdmin) {
-            link = await ensureAdminSetup(firebaseUser);
-          }
+        const canBootstrapAdmin = await checkAdminBootstrapEligibility(firebaseUser);
+        if (
+          canBootstrapAdmin &&
+          (!link || link.role !== 'admin' || link.memberId !== SUPER_ADMIN_MEMBER_ID)
+        ) {
+          link = await ensureAdminSetup(firebaseUser);
         }
 
         if (link) {
@@ -268,6 +271,9 @@ export default function App() {
             if (lookup.errorReason) {
               setInviteLookupError(lookup.errorReason);
             }
+          } else if (firebaseUser.email) {
+            const matchedInvite = await fetchPendingInvitationForEmail(firebaseUser.email);
+            setActiveInvitation(matchedInvite);
           }
         }
       } catch (err) {
@@ -290,7 +296,10 @@ export default function App() {
   const enrichedMembers = useMemo(() => {
     return members.map((m) => ({
       ...m,
-      email: contactMap[m.id] || m.email,
+      email:
+        m.id === SUPER_ADMIN_MEMBER_ID
+          ? undefined
+          : sanitizeDisplayEmail(contactMap[m.id] || m.email),
     }));
   }, [members, contactMap]);
 
@@ -406,13 +415,13 @@ export default function App() {
         return {
           ...found,
           designation: SUPER_ADMIN_DESIGNATION,
-          email:
-            found.email && found.email.endsWith('@hoora.me')
-              ? found.email
-              : SUPER_ADMIN_OFFICIAL_EMAIL,
+          email: undefined,
         };
       }
-      return found;
+      return {
+        ...found,
+        email: sanitizeDisplayEmail(found.email),
+      };
     }
     const isSuper = userLink?.memberId === SUPER_ADMIN_MEMBER_ID;
     return {
@@ -427,7 +436,7 @@ export default function App() {
           : 'Data Analyst',
       linkedUid: user?.uid || '',
       active: true,
-      email: isSuper ? SUPER_ADMIN_OFFICIAL_EMAIL : user?.email || undefined,
+      email: isSuper ? undefined : sanitizeDisplayEmail(user?.email),
     };
   }, [enrichedMembers, userLink, user, adminUser, adminMemberId, effectiveRole]);
 
@@ -856,7 +865,12 @@ export default function App() {
         isReadOnly={isReadOnlyViewer}
         currentMemberName={currentMember.name}
         currentDesignation={currentMember.designation}
-        currentEmail={currentMember.email}
+        currentEmail={
+          currentMember.id === SUPER_ADMIN_MEMBER_ID ||
+          isSuperAdminEmail(user?.email)
+            ? undefined
+            : sanitizeDisplayEmail(currentMember.email)
+        }
         currentUserPhotoUrl={user.photoURL}
         currentRole={effectiveRole}
         pendingApprovalCount={pendingApprovalCount}
