@@ -26,7 +26,6 @@ import {
   isOfficialTask,
   isTaskTatMissed,
   resolveHistoricalMemberName,
-  ROLE_META,
   TASK_SOURCE_META,
   TASK_TYPE_META,
 } from '../utils/taskHelpers';
@@ -488,7 +487,7 @@ export const PerformanceReport: React.FC<PerformanceReportProps> = ({
                             {r.member.name}
                           </div>
                           <div className="text-xs text-slate-500 dark:text-slate-400">
-                            {ROLE_META[r.member.role]?.label || 'Resource'}
+                            {r.member.designation || 'Data Analyst'}
                           </div>
                         </div>
                       </button>

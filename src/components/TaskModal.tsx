@@ -12,7 +12,6 @@ import {
   getOperationalMembers,
   isOperationalResourceMember,
   normalizeTaskPriority,
-  ROLE_META,
   TASK_TYPE_META,
   TASK_TYPE_ORDER,
   toDatetimeLocalValue,
@@ -334,7 +333,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                 >
                   {operationalMembers.map((m) => (
                     <option key={m.id} value={m.id}>
-                      {m.name} ({ROLE_META[m.role]?.label || 'Resource'})
+                      {m.name} ({m.designation || 'Data Analyst'})
                       {m.id === currentMember.id ? ' — Self' : ''}
                     </option>
                   ))}

@@ -49,16 +49,20 @@ import {
   formatDurationCompact,
   isLegacyRemovedMember,
   isNonOperationalRole,
+  isOfficialHooraEmail,
   isReadOnlyRole,
   isTaskApproachingDeadline,
   isTaskEscalated,
   isTaskOverdue,
   normalizeTaskPriority,
   ROLE_META,
+  SUPER_ADMIN_DESIGNATION,
+  SUPER_ADMIN_MEMBER_ID,
+  SUPER_ADMIN_OFFICIAL_EMAIL,
 } from '../utils/taskHelpers';
 
 const WORKSPACE_ID = 'hoora-tech';
-const DEFAULT_ADMIN_MEMBER_ID = 'mem_irshad';
+const DEFAULT_ADMIN_MEMBER_ID = SUPER_ADMIN_MEMBER_ID;
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 function toMillis(val: unknown): number {
@@ -100,7 +104,11 @@ function generateSecureInviteToken(): string {
 }
 
 export function resolveAdminMemberId(members: TeamMember[]): string {
-  return members.find((m) => m.role === 'admin')?.id || DEFAULT_ADMIN_MEMBER_ID;
+  return (
+    members.find((m) => m.id === DEFAULT_ADMIN_MEMBER_ID)?.id ||
+    members.find((m) => m.role === 'admin')?.id ||
+    DEFAULT_ADMIN_MEMBER_ID
+  );
 }
 
 export async function fetchUserLink(uid: string): Promise<UserLink | null> {
@@ -146,10 +154,60 @@ export async function checkAdminBootstrapEligibility(user: User): Promise<boolea
   }
 }
 
+function resolveSuperAdminOfficialEmail(userEmail?: string | null): string {
+  const clean = (userEmail || '').trim().toLowerCase();
+  return isOfficialHooraEmail(clean) ? clean : SUPER_ADMIN_OFFICIAL_EMAIL;
+}
+
+export async function syncSuperAdminProfile(user: User): Promise<void> {
+  const memberRef = doc(db, 'members', DEFAULT_ADMIN_MEMBER_ID);
+  const contactRef = doc(db, 'memberContacts', DEFAULT_ADMIN_MEMBER_ID);
+  const targetEmail = resolveSuperAdminOfficialEmail(user.email);
+
+  try {
+    const memberSnap = await getDoc(memberRef);
+    if (memberSnap.exists()) {
+      const data = memberSnap.data();
+      if (
+        data.designation !== SUPER_ADMIN_DESIGNATION ||
+        data.role !== 'admin' ||
+        data.linkedUid !== user.uid ||
+        data.active !== true
+      ) {
+        await updateDoc(memberRef, {
+          role: 'admin',
+          designation: SUPER_ADMIN_DESIGNATION,
+          linkedUid: user.uid,
+          active: true,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    const contactSnap = await getDoc(contactRef);
+    if (
+      !contactSnap.exists() ||
+      !isOfficialHooraEmail(String(contactSnap.data().email || '')) ||
+      contactSnap.data().linkedUid !== user.uid
+    ) {
+      await setDoc(contactRef, {
+        memberId: DEFAULT_ADMIN_MEMBER_ID,
+        linkedUid: user.uid,
+        email: targetEmail,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    console.warn('Super Admin profile sync skipped:', error);
+  }
+}
+
 export async function ensureAdminSetup(user: User): Promise<UserLink> {
   const memberId = DEFAULT_ADMIN_MEMBER_ID;
   const displayName =
-    (user.displayName || 'Workspace Admin').trim().slice(0, 100) || 'Workspace Admin';
+    (user.displayName || 'Workspace Super Admin').trim().slice(0, 100) ||
+    'Workspace Super Admin';
+  const officialEmail = resolveSuperAdminOfficialEmail(user.email);
 
   // Ensure /admins/{uid} marker exists
   const adminRef = doc(db, 'admins', user.uid);
@@ -176,7 +234,7 @@ export async function ensureAdminSetup(user: User): Promise<UserLink> {
         workspaceId: WORKSPACE_ID,
         name: displayName,
         role: 'admin',
-        designation: 'Admin · Hoora Technologies',
+        designation: SUPER_ADMIN_DESIGNATION,
         linkedUid: user.uid,
         active: true,
         createdAt: serverTimestamp(),
@@ -185,10 +243,15 @@ export async function ensureAdminSetup(user: User): Promise<UserLink> {
     } else {
       const data = memberSnap.data();
       resolvedName = String(data.name || displayName).slice(0, 100);
-      if (data.linkedUid !== user.uid || data.role !== 'admin') {
+      if (
+        data.linkedUid !== user.uid ||
+        data.role !== 'admin' ||
+        data.designation !== SUPER_ADMIN_DESIGNATION
+      ) {
         await updateDoc(memberRef, {
           linkedUid: user.uid,
           role: 'admin',
+          designation: SUPER_ADMIN_DESIGNATION,
           active: true,
           updatedAt: serverTimestamp(),
         });
@@ -198,17 +261,15 @@ export async function ensureAdminSetup(user: User): Promise<UserLink> {
     handleFirestoreError(error, OperationType.WRITE, `members/${memberId}`);
   }
 
-  if (user.email) {
-    try {
-      await setDoc(doc(db, 'memberContacts', memberId), {
-        memberId,
-        linkedUid: user.uid,
-        email: user.email.trim().toLowerCase().slice(0, 200),
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `memberContacts/${memberId}`);
-    }
+  try {
+    await setDoc(doc(db, 'memberContacts', memberId), {
+      memberId,
+      linkedUid: user.uid,
+      email: officialEmail,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `memberContacts/${memberId}`);
   }
 
   const linkRef = doc(db, 'userLinks', user.uid);
@@ -335,10 +396,16 @@ export async function createInvitation(
   const cleanEmail = input.email.trim().toLowerCase().slice(0, 200);
   const cleanDesignation = (input.designation.trim() || 'Data Analyst').slice(0, 100);
   const safeRole: SelectableTeamRole =
-    input.role === 'manager' || input.role === 'director' ? input.role : 'resource';
+    input.role === 'admin' ? 'admin' : 'resource';
 
   if (!cleanName || !cleanEmail || !cleanEmail.includes('@')) {
-    throw new Error('A valid full name and email address are required.');
+    throw new Error('A valid full name and official @hoora.me email address are required.');
+  }
+  if (!isOfficialHooraEmail(cleanEmail)) {
+    throw new Error('Only official @hoora.me email addresses (name@hoora.me) are allowed.');
+  }
+  if (/super\s*admin/i.test(cleanDesignation)) {
+    throw new Error('There can only be one Super Admin in the workspace.');
   }
 
   try {
@@ -456,57 +523,6 @@ export async function createInvitation(
   }
 }
 
-export async function sendInvitationEmail(
-  invite: TeamInvitation,
-  user: User,
-  inviteUrl: string
-): Promise<{ sent: boolean; configured: boolean; message: string }> {
-  const idToken = await user.getIdToken();
-  const res = await fetch('/api/invitations/send', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      toEmail: invite.email,
-      recipientName: invite.name,
-      roleLabel: ROLE_META[invite.role]?.label || invite.role,
-      inviterName: invite.invitedByName,
-      inviteUrl,
-    }),
-  });
-
-  const body = (await res.json().catch(() => ({}))) as {
-    sent?: boolean;
-    configured?: boolean;
-    reason?: string;
-    error?: string;
-  };
-
-  if (res.ok && body.sent) {
-    await updateDoc(doc(db, 'invitations', invite.token), {
-      status: 'sent',
-      sentAtMs: Date.now(),
-      updatedAt: serverTimestamp(),
-    });
-    return {
-      sent: true,
-      configured: true,
-      message: `Invitation email sent to ${invite.email}.`,
-    };
-  }
-
-  return {
-    sent: false,
-    configured: Boolean(body.configured),
-    message:
-      body.reason ||
-      body.error ||
-      'Email delivery is not configured on this server. Copy and share the invitation link manually.',
-  };
-}
-
 export async function revokeInvitation(
   invite: TeamInvitation,
   actorContext: {
@@ -601,7 +617,10 @@ export async function acceptInvitation(
   invite: TeamInvitation
 ): Promise<UserLink> {
   if (!user.emailVerified || !user.email) {
-    throw new Error('A verified Google email address is required to accept an invitation.');
+    throw new Error('A verified official @hoora.me Google account is required to accept an invitation.');
+  }
+  if (!isOfficialHooraEmail(user.email)) {
+    throw new Error('Only official @hoora.me email accounts (name@hoora.me) can accept workspace invitations.');
   }
   if (user.email.trim().toLowerCase() !== invite.email.trim().toLowerCase()) {
     throw new Error(`Please sign in with ${invite.email} to accept this invitation.`);
@@ -804,9 +823,14 @@ export function subscribeTasks(
 }
 
 export function subscribeTaskAuditLogs(
+  isAdmin: boolean,
   onData: (logs: Array<TaskAuditLog>) => void,
   onError?: (message: string) => void
 ): () => void {
+  if (!isAdmin) {
+    onData([]);
+    return () => {};
+  }
   const q = query(
     collection(db, 'taskAuditLogs'),
     where('workspaceId', '==', WORKSPACE_ID),
@@ -889,9 +913,14 @@ export function subscribeNotifications(
 }
 
 export function subscribeIncomingRequests(
+  isAdmin: boolean,
   onData: (requests: IncomingAnalyticsRequest[]) => void,
   onError?: (message: string) => void
 ): () => void {
+  if (!isAdmin) {
+    onData([]);
+    return () => {};
+  }
   const q = query(
     collection(db, 'incomingRequests'),
     where('workspaceId', '==', WORKSPACE_ID),
@@ -978,11 +1007,13 @@ export async function updateTeamMemberRole(
     role: UserRole;
   }
 ): Promise<void> {
-  if (member.role === 'admin') {
-    throw new Error('The Workspace Admin role cannot be changed.');
+  if (member.id === DEFAULT_ADMIN_MEMBER_ID) {
+    throw new Error('The Super Admin role cannot be changed.');
   }
-  const safeRole: SelectableTeamRole =
-    nextRole === 'manager' || nextRole === 'director' ? nextRole : 'resource';
+  if (actorContext && member.linkedUid && member.linkedUid === actorContext.uid && nextRole !== 'admin') {
+    throw new Error('You cannot remove your own Admin access.');
+  }
+  const safeRole: SelectableTeamRole = nextRole === 'admin' ? 'admin' : 'resource';
   try {
     const batch = writeBatch(db);
     batch.update(doc(db, 'members', member.id), {
@@ -1011,7 +1042,7 @@ export async function updateTeamMemberRole(
           intendedAssigneeName: member.name,
           fromStatus: member.role,
           toStatus: safeRole,
-          note: `Changed ${member.name}'s role from ${member.role} to ${safeRole}`,
+          note: `Changed ${member.name}'s access from ${ROLE_META[member.role]?.label || member.role} to ${ROLE_META[safeRole].label}`,
         },
         Date.now()
       );
@@ -1031,12 +1062,15 @@ export async function removeTeamMember(
     role: UserRole;
   }
 ): Promise<void> {
+  if (memberId === DEFAULT_ADMIN_MEMBER_ID) {
+    throw new Error('The Super Admin cannot be removed.');
+  }
+  if (actorContext && actorContext.memberId === memberId) {
+    throw new Error('You cannot remove your own active Admin account.');
+  }
   try {
     const memberRef = doc(db, 'members', memberId);
     const snap = await getDoc(memberRef);
-    if (snap.exists() && snap.data().role === 'admin') {
-      throw new Error('The Workspace Admin cannot be removed.');
-    }
     const linkedUid = snap.exists() ? String(snap.data().linkedUid || '') : '';
     const memberName = snap.exists() ? String(snap.data().name || memberId) : memberId;
     const prevRole = snap.exists() ? String(snap.data().role || 'resource') : 'resource';
@@ -1147,14 +1181,14 @@ function addNotificationToBatch(
 
 async function assertOperationalAssignee(memberId: string): Promise<void> {
   if (!memberId) {
-    throw new Error('An operational Resource assignee is required.');
+    throw new Error('A team assignee is required.');
   }
   const snap = await getDoc(doc(db, 'members', memberId));
   if (snap.exists()) {
     const role = snap.data().role as UserRole | undefined;
-    if (isNonOperationalRole(role)) {
+    if (isNonOperationalRole(role, memberId)) {
       throw new Error(
-        'Manager, Director, and Admin accounts cannot be assigned operational tasks.'
+        'The primary Workspace Admin account cannot be assigned operational tasks.'
       );
     }
   }
@@ -1184,7 +1218,7 @@ export async function createTaskDoc(input: {
   externalUrl?: string;
 }): Promise<{ taskId: string; requiresApproval: boolean }> {
   if (isReadOnlyRole(input.actorRole)) {
-    throw new Error('Manager and Director accounts have view-only access and cannot create or assign tasks.');
+    throw new Error('This account has view-only access and cannot create or assign tasks.');
   }
   await assertOperationalAssignee(input.assigneeId);
 
@@ -1895,9 +1929,14 @@ export async function saveWorkspaceSettings(
 }
 
 export function subscribeSyncLogs(
+  isAdmin: boolean,
   onData: (logs: IntegrationSyncLog[]) => void,
   onError?: (message: string) => void
 ): () => void {
+  if (!isAdmin) {
+    onData([]);
+    return () => {};
+  }
   const q = query(
     collection(db, 'syncLogs'),
     where('workspaceId', '==', WORKSPACE_ID),
@@ -2123,6 +2162,72 @@ export async function syncAutomaticTatAlerts(
     } catch {
       // Ignore transient rule/offline races without interrupting dashboard
     }
+  }
+}
+
+async function deleteCollectionByWorkspace(
+  collectionName: string,
+  filterFn?: (data: Record<string, unknown>) => boolean
+): Promise<number> {
+  const q = query(
+    collection(db, collectionName),
+    where('workspaceId', '==', WORKSPACE_ID)
+  );
+  const snap = await getDocs(q);
+  const refs = snap.docs
+    .filter((d) => (filterFn ? filterFn(d.data() as Record<string, unknown>) : true))
+    .map((d) => d.ref);
+
+  for (let i = 0; i < refs.length; i += 400) {
+    const batch = writeBatch(db);
+    refs.slice(i, i + 400).forEach((ref) => batch.delete(ref));
+    await batch.commit();
+  }
+  return refs.length;
+}
+
+export async function clearAllAuditHistory(): Promise<number> {
+  try {
+    return await deleteCollectionByWorkspace('taskAuditLogs');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, 'taskAuditLogs');
+  }
+}
+
+export async function resetWorkspaceFresh(): Promise<{
+  deletedLogs: number;
+  deletedTasks: number;
+  deletedNotifications: number;
+  deletedRequests: number;
+  deletedSyncLogs: number;
+}> {
+  try {
+    const [
+      deletedLogs,
+      deletedTasks,
+      deletedNotifications,
+      deletedRequests,
+      deletedSyncLogs,
+    ] = await Promise.all([
+      deleteCollectionByWorkspace('taskAuditLogs'),
+      deleteCollectionByWorkspace('tasks'),
+      deleteCollectionByWorkspace('notifications'),
+      deleteCollectionByWorkspace('incomingRequests'),
+      deleteCollectionByWorkspace('syncLogs'),
+      deleteCollectionByWorkspace(
+        'invitations',
+        (d) => d.status !== 'pending' && d.status !== 'sent'
+      ),
+    ]);
+    return {
+      deletedLogs,
+      deletedTasks,
+      deletedNotifications,
+      deletedRequests,
+      deletedSyncLogs,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, 'workspace');
   }
 }
 

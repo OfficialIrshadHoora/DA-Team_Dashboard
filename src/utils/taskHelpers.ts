@@ -29,6 +29,25 @@ export const REMOVED_LEGACY_MEMBER_NAMES = new Set([
   'jyotindra',
 ]);
 
+export const PRIMARY_ADMIN_MEMBER_ID = 'mem_irshad';
+export const SUPER_ADMIN_MEMBER_ID = PRIMARY_ADMIN_MEMBER_ID;
+export const SUPER_ADMIN_OFFICIAL_EMAIL = 'md.irshad@hoora.me';
+export const SUPER_ADMIN_DESIGNATION = 'Super Admin';
+export const OFFICIAL_EMAIL_DOMAIN = '@hoora.me';
+
+export function isOfficialHooraEmail(email?: string | null): boolean {
+  const clean = (email || '').trim().toLowerCase();
+  return /^[a-z0-9._%+-]+@hoora\.me$/.test(clean);
+}
+
+export function isSuperAdminMember(
+  member?: Pick<TeamMember, 'id' | 'role'> | null
+): boolean {
+  return Boolean(
+    member && member.id === SUPER_ADMIN_MEMBER_ID && member.role === 'admin'
+  );
+}
+
 export const SELECTABLE_TEAM_ROLES: Array<{
   value: SelectableTeamRole;
   label: string;
@@ -37,17 +56,12 @@ export const SELECTABLE_TEAM_ROLES: Array<{
   {
     value: 'resource',
     label: 'Resource',
-    description: 'Operational DA team member who executes and updates assigned tasks.',
+    description: 'Operational DA team member who executes and updates tasks.',
   },
   {
-    value: 'manager',
-    label: 'Manager',
-    description: 'Management role with view-only access to all tasks, activity, and reports.',
-  },
-  {
-    value: 'director',
-    label: 'Director',
-    description: 'Executive role with view-only access to all tasks, activity, and reports.',
+    value: 'admin',
+    label: 'Admin',
+    description: 'Full workspace access to allot tasks, approve requests, and manage the team.',
   },
 ];
 
@@ -64,16 +78,18 @@ export function isReadOnlyRole(role?: UserRole | null): boolean {
   return role === 'manager' || role === 'director';
 }
 
-export function isNonOperationalRole(role?: UserRole | null): boolean {
-  return role === 'admin' || role === 'manager' || role === 'director';
+export function isNonOperationalRole(role?: UserRole | null, memberId?: string): boolean {
+  if (role === 'manager' || role === 'director') return true;
+  return role === 'admin' && memberId === PRIMARY_ADMIN_MEMBER_ID;
 }
 
-export function isOperationalResourceRole(role?: UserRole | null): boolean {
-  return role === 'resource' || role === 'supervisor';
+export function isOperationalResourceRole(role?: UserRole | null, memberId?: string): boolean {
+  if (role === 'resource' || role === 'supervisor') return true;
+  return role === 'admin' && memberId !== PRIMARY_ADMIN_MEMBER_ID;
 }
 
 export function isOperationalResourceMember(member: TeamMember): boolean {
-  return isOperationalResourceRole(member.role) && member.active !== false;
+  return isOperationalResourceRole(member.role, member.id) && member.active !== false;
 }
 
 export function getOperationalMembers(members: TeamMember[]): TeamMember[] {
@@ -125,8 +141,8 @@ export function getEffectiveInvitationStatus(
 
 export const ROLE_META: Record<UserRole, { label: string; shortLabel: string }> = {
   admin: { label: 'Admin', shortLabel: 'Admin' },
-  director: { label: 'Director', shortLabel: 'Director' },
-  manager: { label: 'Manager', shortLabel: 'Manager' },
+  director: { label: 'Resource', shortLabel: 'Resource' },
+  manager: { label: 'Resource', shortLabel: 'Resource' },
   supervisor: { label: 'Resource', shortLabel: 'Resource' },
   resource: { label: 'Resource', shortLabel: 'Resource' },
 };

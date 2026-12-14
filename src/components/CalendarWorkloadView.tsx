@@ -11,7 +11,6 @@ import {
   isTaskApproachingDeadline,
   isTaskOverdue,
   resolveHistoricalMemberName,
-  ROLE_META,
   TASK_PRIORITY_META,
   TASK_STATUS_META,
 } from '../utils/taskHelpers';
@@ -442,7 +441,7 @@ export const CalendarWorkloadView: React.FC<CalendarWorkloadViewProps> = ({
                       {w.member.name}
                     </div>
                     <div className="text-xs text-slate-500 dark:text-slate-400">
-                      {ROLE_META[w.member.role]?.label || w.member.role}
+                      {w.member.designation || 'Data Analyst'}
                     </div>
                   </div>
                 </button>

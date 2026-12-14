@@ -2,9 +2,7 @@ import React, { useState } from 'react';
 import {
   Check,
   Copy,
-  Mail,
-  RefreshCw,
-  Send,
+  Link2,
   Trash2,
   X,
   XCircle,
@@ -18,6 +16,8 @@ import {
   formatTimestamp,
   getEffectiveInvitationStatus,
   getInitials,
+  isOfficialHooraEmail,
+  PRIMARY_ADMIN_MEMBER_ID,
   ROLE_META,
   SELECTABLE_TEAM_ROLES,
 } from '../utils/taskHelpers';
@@ -27,8 +27,10 @@ interface TeamModalProps {
   members: TeamMember[];
   invitations: TeamInvitation[];
   isAdmin: boolean;
+  currentMemberId: string;
+  currentUserUid: string;
   onClose: () => void;
-  onCreateAndSendInvitation: (input: {
+  onCreateInvitation: (input: {
     name: string;
     designation: string;
     email: string;
@@ -36,12 +38,6 @@ interface TeamModalProps {
   }) => Promise<{
     invitation: TeamInvitation;
     inviteUrl: string;
-    emailResult: { sent: boolean; configured: boolean; message: string };
-  }>;
-  onResendInvitation: (invite: TeamInvitation) => Promise<{
-    sent: boolean;
-    configured: boolean;
-    message: string;
   }>;
   onRevokeInvitation: (invite: TeamInvitation) => Promise<void>;
   onUpdateRole: (
@@ -70,9 +66,10 @@ export const TeamModal: React.FC<TeamModalProps> = ({
   members,
   invitations,
   isAdmin,
+  currentMemberId,
+  currentUserUid,
   onClose,
-  onCreateAndSendInvitation,
-  onResendInvitation,
+  onCreateInvitation,
   onRevokeInvitation,
   onUpdateRole,
   onRemoveMember,
@@ -81,10 +78,10 @@ export const TeamModal: React.FC<TeamModalProps> = ({
   const [designation, setDesignation] = useState('');
   const [role, setRole] = useState<SelectableTeamRole>('resource');
   const [email, setEmail] = useState('');
+  const [emailError, setEmailError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [lastCreatedBanner, setLastCreatedBanner] = useState<{
     inviteUrl: string;
-    sent: boolean;
     message: string;
   } | null>(null);
   const [copiedToken, setCopiedToken] = useState<string | null>(null);
@@ -108,20 +105,30 @@ export const TeamModal: React.FC<TeamModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !email.trim()) return;
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanDesignation = designation.trim() || 'Data Analyst';
+    if (!name.trim() || !cleanEmail) return;
+    if (!isOfficialHooraEmail(cleanEmail)) {
+      setEmailError('Use an official @hoora.me email address (e.g. name@hoora.me).');
+      return;
+    }
+    if (/super\s*admin/i.test(cleanDesignation)) {
+      setEmailError('There can only be one Super Admin in the workspace.');
+      return;
+    }
+    setEmailError(null);
     setSubmitting(true);
     setLastCreatedBanner(null);
     try {
-      const result = await onCreateAndSendInvitation({
+      const result = await onCreateInvitation({
         name: name.trim(),
-        designation: designation.trim() || 'Data Analyst',
-        email: email.trim().toLowerCase(),
+        designation: cleanDesignation,
+        email: cleanEmail,
         role,
       });
       setLastCreatedBanner({
         inviteUrl: result.inviteUrl,
-        sent: result.emailResult.sent,
-        message: result.emailResult.message,
+        message: `Invite link ready for ${result.invitation.name} (${result.invitation.email}). Copy and share it directly.`,
       });
       setName('');
       setDesignation('');
@@ -141,7 +148,7 @@ export const TeamModal: React.FC<TeamModalProps> = ({
               Team Access &amp; Invitations
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Invite members as Resource, Manager, or Director via single-use, email-verified links.
+              Invite members with Admin or Resource access using official @hoora.me emails (name@hoora.me).
             </p>
           </div>
           <button
@@ -196,36 +203,46 @@ export const TeamModal: React.FC<TeamModalProps> = ({
                   ))}
                 </select>
               </div>
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                <input
-                  type="email"
-                  required
-                  maxLength={200}
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="Enter work email address"
-                  className="flex-1 px-3 py-2 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:border-yellow-500 focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 font-semibold text-slate-950 bg-yellow-400 hover:bg-yellow-300 rounded-md transition-colors whitespace-nowrap disabled:opacity-60 cursor-pointer"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>{submitting ? 'Creating...' : 'Send Invitation'}</span>
-                </button>
+              <div className="space-y-1.5">
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <input
+                    type="email"
+                    required
+                    maxLength={200}
+                    value={email}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      if (emailError) setEmailError(null);
+                    }}
+                    placeholder="Enter official @hoora.me email (e.g. name@hoora.me)"
+                    className={`flex-1 px-3 py-2 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border rounded-md focus:outline-none ${
+                      emailError
+                        ? 'border-red-500 focus:border-red-500'
+                        : 'border-slate-300 dark:border-slate-700 focus:border-yellow-500'
+                    }`}
+                  />
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 font-semibold text-slate-950 bg-yellow-400 hover:bg-yellow-300 rounded-md transition-colors whitespace-nowrap disabled:opacity-60 cursor-pointer"
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    <span>{submitting ? 'Creating...' : 'Create Invite Link'}</span>
+                  </button>
+                </div>
+                {emailError ? (
+                  <p className="text-xs text-red-600 dark:text-red-400">{emailError}</p>
+                ) : (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Official company emails only (<span className="font-mono">name@hoora.me</span>). Only 1 Super Admin is permitted.
+                  </p>
+                )}
               </div>
 
               {lastCreatedBanner && (
-                <div
-                  className={`p-3 rounded-lg border text-xs space-y-2 ${
-                    lastCreatedBanner.sent
-                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
-                      : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
-                  }`}
-                >
+                <div className="p-3 rounded-lg border text-xs space-y-2 bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200">
                   <div className="flex items-start gap-2">
-                    <Mail className="w-4 h-4 shrink-0 mt-0.5" />
+                    <Link2 className="w-4 h-4 shrink-0 mt-0.5" />
                     <span>{lastCreatedBanner.message}</span>
                   </div>
                   <div className="flex items-center gap-2">
@@ -311,28 +328,6 @@ export const TeamModal: React.FC<TeamModalProps> = ({
                             onClick={async () => {
                               setBusyToken(inv.token);
                               try {
-                                const res = await onResendInvitation(inv);
-                                setLastCreatedBanner({
-                                  inviteUrl,
-                                  sent: res.sent,
-                                  message: res.message,
-                                });
-                              } finally {
-                                setBusyToken(null);
-                              }
-                            }}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded disabled:opacity-50 cursor-pointer"
-                            title="Attempt email delivery"
-                          >
-                            <RefreshCw className="w-3 h-3" />
-                            <span>Resend</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={async () => {
-                              setBusyToken(inv.token);
-                              try {
                                 await onRevokeInvitation(inv);
                               } finally {
                                 setBusyToken(null);
@@ -361,10 +356,13 @@ export const TeamModal: React.FC<TeamModalProps> = ({
               {members.map((m) => {
                 const confirming = confirmRemoveId === m.id;
                 const removing = removingId === m.id;
+                const isSuperAdmin = m.id === PRIMARY_ADMIN_MEMBER_ID;
+                const isPrimaryOrSelf =
+                  isSuperAdmin ||
+                  m.id === currentMemberId ||
+                  (Boolean(m.linkedUid) && m.linkedUid === currentUserUid);
                 const effectiveSelectRole: SelectableTeamRole =
-                  m.role === 'manager' || m.role === 'director'
-                    ? m.role
-                    : 'resource';
+                  m.role === 'admin' ? 'admin' : 'resource';
                 return (
                   <div
                     key={m.id}
@@ -376,19 +374,20 @@ export const TeamModal: React.FC<TeamModalProps> = ({
                       </span>
                       <div className="min-w-0">
                         <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
-                          {m.name}{' '}
-                          <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
-                            · {ROLE_META[m.role]?.label || 'Resource'}
-                          </span>
+                          {m.name}
                         </div>
                         <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                          {m.designation}
+                          {isSuperAdmin ? 'Super Admin' : m.designation}
                           {m.email ? ` · ${m.email}` : ''}
-                          {!m.linkedUid && m.role !== 'admin' ? ' · Awaiting activation' : ''}
+                          {!m.linkedUid ? ' · Awaiting activation' : ''}
                         </div>
                       </div>
                     </div>
-                    {isAdmin && m.role !== 'admin' && (
+                    {isSuperAdmin ? (
+                      <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 shrink-0">
+                        Super Admin
+                      </span>
+                    ) : isAdmin && !isPrimaryOrSelf && (
                       <div className="flex items-center gap-1.5 shrink-0">
                         {!confirming && (
                           <select

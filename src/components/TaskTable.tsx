@@ -479,15 +479,17 @@ export const TaskTable: React.FC<TaskTableProps> = ({
 
                   <td className="py-2.5 pl-2 pr-4 align-top text-right whitespace-nowrap">
                     <div className="inline-flex items-center gap-0.5">
-                      <button
-                        type="button"
-                        onClick={() => onOpenAudit(task)}
-                        className="p-1.5 text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 rounded hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                        title="View assignment & approval audit trail"
-                        aria-label={`Audit history for ${task.title}`}
-                      >
-                        <History className="w-4 h-4" />
-                      </button>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenAudit(task)}
+                          className="p-1.5 text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 rounded hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                          title="View assignment & approval audit trail"
+                          aria-label={`Audit history for ${task.title}`}
+                        >
+                          <History className="w-4 h-4" />
+                        </button>
+                      )}
                       {canEditDetails && (
                         <button
                           type="button"

@@ -27,6 +27,14 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isOfficialHooraEmail(email) {
+      return email is string && email.lower().matches('^[a-z0-9._%+\\-]+@hoora\\.me$');
+    }
+
+    function isNotSuperAdminDesignation(designation) {
+      return designation is string && !designation.lower().matches('.*super\\s*admin.*');
+    }
+
     function isAdminEmail() {
       return isVerifiedUser() &&
         request.auth.token.email is string &&
@@ -137,8 +145,10 @@ service cloud.firestore {
       data.memberId is string && data.memberId.size() >= 1 && data.memberId.size() <= 128 &&
       data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
       data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+      isOfficialHooraEmail(data.email) &&
       data.designation is string && data.designation.size() >= 1 && data.designation.size() <= 100 &&
-      data.role in ['resource', 'manager', 'director'] &&
+      isNotSuperAdminDesignation(data.designation) &&
+      data.role in ['admin', 'resource', 'manager', 'director'] &&
       data.status in ['pending', 'sent', 'accepted', 'expired', 'revoked'] &&
       data.invitedByUid is string && data.invitedByUid.size() >= 1 && data.invitedByUid.size() <= 128 &&
       data.invitedByName is string && data.invitedByName.size() >= 1 && data.invitedByName.size() <= 100 &&
@@ -377,6 +387,7 @@ service cloud.firestore {
       );
       allow list: if isAdmin() && resource.data.workspaceId == 'hoora-tech';
       allow create: if isValidId(token) && isAdmin() && isValidInvitation(incoming()) &&
+        incoming().role in ['admin', 'resource'] &&
         incoming().token == token &&
         incoming().status in ['pending', 'sent'] &&
         incoming().invitedByUid == request.auth.uid &&
@@ -397,6 +408,7 @@ service cloud.firestore {
             resource != null &&
             existing().workspaceId == 'hoora-tech' &&
             request.auth.token.email is string &&
+            isOfficialHooraEmail(request.auth.token.email) &&
             existing().email.lower() == request.auth.token.email.lower() &&
             existing().status in ['pending', 'sent'] &&
             existing().expiresAt > request.time &&
@@ -428,20 +440,22 @@ service cloud.firestore {
       allow create: if isValidId(memberId) && isValidMember(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        isAdmin() && (
-          incoming().role in ['resource', 'manager', 'director'] ||
-          (incoming().role == 'admin' && incoming().linkedUid == request.auth.uid)
-        );
+        isAdmin() &&
+        incoming().role in ['admin', 'resource'] &&
+        (memberId == 'mem_irshad' || isNotSuperAdminDesignation(incoming().designation));
       allow update: if isValidId(memberId) && isValidMember(incoming()) &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           (
             isAdmin() &&
-            (incoming().role != 'admin' || existing().role == 'admin')
+            incoming().role in ['admin', 'resource', 'manager', 'director'] &&
+            (memberId == 'mem_irshad' || isNotSuperAdminDesignation(incoming().designation)) &&
+            (memberId != 'mem_irshad' || incoming().role == 'admin') &&
+            (incoming().linkedUid != request.auth.uid || incoming().role == existing().role)
           ) || (
             isVerifiedUser() &&
             existing().linkedUid == '' &&
-            existing().role in ['resource', 'manager', 'director'] &&
+            existing().role in ['admin', 'resource', 'manager', 'director'] &&
             incoming().role == existing().role &&
             incoming().linkedUid == request.auth.uid &&
             incoming().active == true &&
@@ -450,7 +464,10 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['linkedUid', 'active', 'updatedAt'])
           )
         );
-      allow delete: if isValidId(memberId) && isAdmin();
+      allow delete: if isValidId(memberId) &&
+        isAdmin() &&
+        memberId != 'mem_irshad' &&
+        (resource == null || existing().linkedUid != request.auth.uid);
     }
 
     // PII-Isolated Member Contact Emails
@@ -472,13 +489,18 @@ service cloud.firestore {
       );
       allow create: if isValidId(memberId) && isValidContact(incoming()) &&
         incoming().updatedAt == request.time &&
+        isOfficialHooraEmail(incoming().email) &&
         isAdmin();
       allow update: if isValidId(memberId) && isValidContact(incoming()) &&
         incoming().updatedAt == request.time && (
-          isAdmin() || (
+          (
+            isAdmin() &&
+            isOfficialHooraEmail(incoming().email)
+          ) || (
             isVerifiedUser() &&
             existing().linkedUid == '' &&
             request.auth.token.email is string &&
+            isOfficialHooraEmail(request.auth.token.email) &&
             existing().email.lower() == request.auth.token.email.lower() &&
             existsAfter(/databases/$(database)/documents/userLinks/$(request.auth.uid)) &&
             getAfter(/databases/$(database)/documents/userLinks/$(request.auth.uid)).data.memberId == memberId &&
@@ -488,7 +510,10 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['linkedUid', 'updatedAt'])
           )
         );
-      allow delete: if isValidId(memberId) && isAdmin();
+      allow delete: if isValidId(memberId) &&
+        isAdmin() &&
+        memberId != 'mem_irshad' &&
+        (resource == null || existing().linkedUid != request.auth.uid);
     }
 
     // Trusted RBAC User Links (requires verified Admin OR valid single-use Invitation)
@@ -502,10 +527,11 @@ service cloud.firestore {
         existsAfter(/databases/$(database)/documents/members/$(incoming().memberId)) && (
           (
             isAdmin() &&
-            (incoming().role != 'admin' || request.auth.uid == uid)
+            incoming().role in ['admin', 'resource']
           ) || (
             request.auth.uid == uid &&
             request.auth.token.email is string &&
+            isOfficialHooraEmail(request.auth.token.email) &&
             'inviteToken' in incoming() &&
             isValidId(incoming().inviteToken) &&
             exists(/databases/$(database)/documents/invitations/$(incoming().inviteToken)) &&
@@ -516,7 +542,7 @@ service cloud.firestore {
             getAfter(/databases/$(database)/documents/invitations/$(incoming().inviteToken)).data.acceptedByUid == request.auth.uid &&
             incoming().memberId == get(/databases/$(database)/documents/invitations/$(incoming().inviteToken)).data.memberId &&
             incoming().role == get(/databases/$(database)/documents/invitations/$(incoming().inviteToken)).data.role &&
-            incoming().role in ['resource', 'manager', 'director'] &&
+            incoming().role in ['admin', 'resource', 'manager', 'director'] &&
             getAfter(/databases/$(database)/documents/members/$(incoming().memberId)).data.linkedUid == request.auth.uid
           )
         );
@@ -524,20 +550,27 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         isAdmin() &&
-        (incoming().role != 'admin' || existing().role == 'admin');
-      allow delete: if isValidId(uid) && isAdmin();
+        incoming().role in ['admin', 'resource'] &&
+        existing().memberId != 'mem_irshad' &&
+        (uid != request.auth.uid || incoming().role == existing().role);
+      allow delete: if isValidId(uid) &&
+        isAdmin() &&
+        uid != request.auth.uid &&
+        (resource == null || existing().memberId != 'mem_irshad');
     }
 
     function isOperationalAssignee(memberId) {
       return isValidId(memberId) &&
+        memberId != 'mem_irshad' &&
         existsAfter(/databases/$(database)/documents/members/$(memberId)) &&
-        getAfter(/databases/$(database)/documents/members/$(memberId)).data.role in ['resource', 'supervisor'];
+        getAfter(/databases/$(database)/documents/members/$(memberId)).data.role in ['admin', 'resource', 'supervisor'];
     }
 
     function isExistingOperationalAssignee(memberId) {
       return isValidId(memberId) &&
+        memberId != 'mem_irshad' &&
         exists(/databases/$(database)/documents/members/$(memberId)) &&
-        get(/databases/$(database)/documents/members/$(memberId)).data.role in ['resource', 'supervisor'];
+        get(/databases/$(database)/documents/members/$(memberId)).data.role in ['admin', 'resource', 'supervisor'];
     }
 
     // Shared Hoora Technologies Tasks
@@ -645,17 +678,18 @@ service cloud.firestore {
       );
     }
 
-    // Immutable Audit Trail for Task Assignment, Deadlines, Team & Approval History
+    // Admin-Only Audit Trail for Task Assignment, Deadlines, Team & Approval History
     match /taskAuditLogs/{logId} {
-      allow get: if isValidId(logId) && isHooraMember() && (resource == null || existing().workspaceId == 'hoora-tech');
-      allow list: if isHooraMember() && resource.data.workspaceId == 'hoora-tech';
+      allow get: if isValidId(logId) && isAdmin() && (resource == null || existing().workspaceId == 'hoora-tech');
+      allow list: if isAdmin() && resource.data.workspaceId == 'hoora-tech';
       allow create: if isValidId(logId) && isHooraMember() && !isReadOnlyViewer() && isValidAuditLog(incoming()) &&
         incoming().actorUid == request.auth.uid &&
         incoming().createdAt == request.time && (
           isAdmin() ||
           incoming().action in ['created_direct', 'submitted_for_approval', 'status_changed', 'task_completed', 'deadline_changed', 'cancelled']
         );
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isValidId(logId) && isAdmin();
     }
 
     // Notifications (intended assignees only notified after Admin approval/assignment)
@@ -688,25 +722,22 @@ service cloud.firestore {
       );
     }
 
-    // Integration-ready Incoming Analytics Requests (Hoora Launchpad queue)
+    // Admin-Only Incoming Analytics Requests (Hoora Launchpad queue)
     match /incomingRequests/{requestId} {
-      allow get: if isValidId(requestId) && isHooraMember() && (resource == null || existing().workspaceId == 'hoora-tech');
-      allow list: if isHooraMember() && resource.data.workspaceId == 'hoora-tech';
-      allow create: if isValidId(requestId) && isHooraMember() && !isReadOnlyViewer() && isValidIncomingRequest(incoming()) &&
+      allow get: if isValidId(requestId) && isAdmin() && (resource == null || existing().workspaceId == 'hoora-tech');
+      allow list: if isAdmin() && resource.data.workspaceId == 'hoora-tech';
+      allow create: if isValidId(requestId) && isAdmin() && isValidIncomingRequest(incoming()) &&
         incoming().priority in ['low', 'medium', 'high'] &&
         incoming().createdByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(requestId) && isHooraMember() && !isReadOnlyViewer() && isValidIncomingRequest(incoming()) &&
+      allow update: if isValidId(requestId) && isAdmin() && isValidIncomingRequest(incoming()) &&
         (incoming().priority in ['low', 'medium', 'high'] || (existing().priority == 'urgent' && incoming().priority == 'urgent')) &&
         incoming().workspaceId == existing().workspaceId &&
         incoming().externalTicketId == existing().externalTicketId &&
         incoming().createdByUid == existing().createdByUid &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'convertedTaskId', 'updatedAt'])
-        );
+        incoming().updatedAt == request.time;
       allow delete: if isValidId(requestId) && isAdmin();
     }
 
@@ -719,15 +750,15 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Integration Sync & Retry Logs
+    // Admin-Only Integration Sync & Retry Logs
     match /syncLogs/{logId} {
-      allow get: if isValidId(logId) && isHooraMember() && (resource == null || existing().workspaceId == 'hoora-tech');
-      allow list: if isHooraMember() && resource.data.workspaceId == 'hoora-tech';
-      allow create: if isValidId(logId) && isHooraMember() && !isReadOnlyViewer() && isValidSyncLog(incoming()) &&
+      allow get: if isValidId(logId) && isAdmin() && (resource == null || existing().workspaceId == 'hoora-tech');
+      allow list: if isAdmin() && resource.data.workspaceId == 'hoora-tech';
+      allow create: if isValidId(logId) && isAdmin() && isValidSyncLog(incoming()) &&
         incoming().actorUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(logId) && isHooraMember() && !isReadOnlyViewer() && isValidSyncLog(incoming()) &&
+      allow update: if isValidId(logId) && isAdmin() && isValidSyncLog(incoming()) &&
         incoming().workspaceId == existing().workspaceId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time;

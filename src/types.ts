@@ -1,6 +1,6 @@
 export type UserRole = 'admin' | 'director' | 'manager' | 'supervisor' | 'resource';
 
-export type SelectableTeamRole = 'resource' | 'manager' | 'director';
+export type SelectableTeamRole = 'admin' | 'resource';
 
 export type TaskType = 'daily' | 'regular' | 'bigger';
 

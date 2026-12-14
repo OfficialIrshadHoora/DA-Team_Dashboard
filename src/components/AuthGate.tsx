@@ -12,6 +12,7 @@ import { TeamInvitation } from '../types';
 import {
   formatTimestamp,
   getEffectiveInvitationStatus,
+  isOfficialHooraEmail,
   ROLE_META,
 } from '../utils/taskHelpers';
 
@@ -156,10 +157,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     const effectiveStatus = activeInvitation
       ? getEffectiveInvitationStatus(activeInvitation)
       : null;
+    const isOfficialAccount = isOfficialHooraEmail(user.email);
     const canAccept =
       Boolean(activeInvitation) &&
       (effectiveStatus === 'pending' || effectiveStatus === 'sent') &&
-      Boolean(user.email) &&
+      isOfficialAccount &&
       activeInvitation?.email.toLowerCase() === user.email?.toLowerCase();
 
     return (
@@ -275,13 +277,15 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 </button>
               ) : (
                 <p className="text-xs text-red-600 dark:text-red-400">
-                  {effectiveStatus === 'expired'
-                    ? 'This invitation has expired. Ask your Workspace Admin to issue a new invitation.'
-                    : effectiveStatus === 'revoked'
-                      ? 'This invitation has been revoked by the Workspace Admin.'
-                      : effectiveStatus === 'accepted'
-                        ? 'This invitation has already been used.'
-                        : `Sign in with ${activeInvitation.email} to accept this invitation.`}
+                  {!isOfficialAccount
+                    ? 'Only official @hoora.me Google accounts (name@hoora.me) can accept workspace invitations.'
+                    : effectiveStatus === 'expired'
+                      ? 'This invitation has expired. Ask your Super Admin to issue a new invitation.'
+                      : effectiveStatus === 'revoked'
+                        ? 'This invitation has been revoked by the Super Admin.'
+                        : effectiveStatus === 'accepted'
+                          ? 'This invitation has already been used.'
+                          : `Sign in with ${activeInvitation.email} to accept this invitation.`}
                 </p>
               )}
             </div>
@@ -294,9 +298,10 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                     Invitation Required
                   </h2>
                   <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
-                    Your Google account does not have active workspace access yet.
-                    Open the unique invitation link sent by the Workspace Admin, or
-                    paste your invitation link/token below.
+                    Workspace access is restricted to official{' '}
+                    <span className="font-mono font-medium">@hoora.me</span>{' '}
+                    accounts. Open the unique invitation link sent by the Super
+                    Admin, or paste your invitation link/token below.
                   </p>
                 </div>
               </div>

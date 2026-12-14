@@ -46,7 +46,7 @@
     },
     "AdminMarker": {
       "title": "AdminMarker",
-      "description": "Single verified Admin UID record in Firestore.",
+      "description": "Single Workspace Super Admin UID marker in Firestore.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -58,7 +58,7 @@
     },
     "TeamInvitation": {
       "title": "TeamInvitation",
-      "description": "Unique, time-limited, single-use invitation for onboarding a new Resource, Manager, or Director.",
+      "description": "Unique, time-limited, single-use invitation for onboarding a new Admin or Resource with an official @hoora.me email.",
       "type": "object",
       "properties": {
         "token": { "type": "string", "minLength": 16, "maxLength": 128 },
@@ -67,7 +67,7 @@
         "name": { "type": "string", "minLength": 1, "maxLength": 100 },
         "email": { "type": "string", "format": "email", "maxLength": 200 },
         "designation": { "type": "string", "minLength": 1, "maxLength": 100 },
-        "role": { "type": "string", "enum": ["resource", "manager", "director"] },
+        "role": { "type": "string", "enum": ["admin", "resource", "manager", "director"] },
         "status": { "type": "string", "enum": ["pending", "sent", "accepted", "expired", "revoked"] },
         "invitedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "invitedByName": { "type": "string", "minLength": 1, "maxLength": 100 },
@@ -154,7 +154,7 @@
     },
     "TaskAuditLog": {
       "title": "TaskAuditLog",
-      "description": "Immutable chronological audit trail for tasks, deadlines, approvals, completions, and team role/invitation activity.",
+      "description": "Admin-only chronological audit trail for tasks, deadlines, approvals, completions, and team role/invitation activity.",
       "type": "object",
       "properties": {
         "workspaceId": { "type": "string" },
@@ -328,7 +328,7 @@
     },
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/AdminMarker" },
-      "description": "Single verified Workspace Admin registry."
+      "description": "Bootstrap Workspace Admin marker registry."
     },
     "/invitations/{token}": {
       "schema": { "$ref": "#/entities/TeamInvitation" },
@@ -340,7 +340,7 @@
     },
     "/taskAuditLogs/{logId}": {
       "schema": { "$ref": "#/entities/TaskAuditLog" },
-      "description": "Immutable assignment, deadline, completion, team, and approval audit history."
+      "description": "Admin-only assignment, deadline, completion, team, and approval audit history."
     },
     "/notifications/{notificationId}": {
       "schema": { "$ref": "#/entities/AppNotification" },
@@ -348,7 +348,7 @@
     },
     "/incomingRequests/{requestId}": {
       "schema": { "$ref": "#/entities/IncomingAnalyticsRequest" },
-      "description": "Hoora Launchpad integration-ready queue of incoming analytics requests."
+      "description": "Admin-only Hoora Launchpad integration queue of incoming analytics requests."
     },
     "/workspaceSettings/{workspaceId}": {
       "schema": { "$ref": "#/entities/WorkspaceSettings" },
@@ -356,7 +356,7 @@
     },
     "/syncLogs/{logId}": {
       "schema": { "$ref": "#/entities/IntegrationSyncLog" },
-      "description": "Synchronization audit and retry log for external integrations."
+      "description": "Admin-only synchronization audit and retry log for external integrations."
     }
   }
 }

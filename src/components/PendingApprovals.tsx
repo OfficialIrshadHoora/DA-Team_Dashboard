@@ -219,14 +219,16 @@ export const PendingApprovals: React.FC<PendingApprovalsProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => onOpenAudit(task)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                    >
-                      <History className="w-3.5 h-3.5" />
-                      <span>Audit</span>
-                    </button>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenAudit(task)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        <History className="w-3.5 h-3.5" />
+                        <span>Audit</span>
+                      </button>
+                    )}
 
                     {isAdmin && !readOnly ? (
                       <>
@@ -407,14 +409,16 @@ export const PendingApprovals: React.FC<PendingApprovalsProps> = ({
                         {statusMeta.label}
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => onOpenAudit(task)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                    >
-                      <History className="w-3.5 h-3.5" />
-                      <span>History</span>
-                    </button>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenAudit(task)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        <History className="w-3.5 h-3.5" />
+                        <span>History</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               );

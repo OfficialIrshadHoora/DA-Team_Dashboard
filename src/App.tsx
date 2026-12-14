@@ -39,6 +39,7 @@ import {
   cancelPendingRequest,
   checkAdminBootstrapEligibility,
   cleanupRemovedDemoProfiles,
+  clearAllAuditHistory,
   createIncomingRequest,
   createInvitation,
   createTaskDoc,
@@ -55,10 +56,10 @@ import {
   recordSyncLog,
   rejectTaskRequest,
   removeTeamMember,
+  resetWorkspaceFresh,
   resolveAdminMemberId,
   revokeInvitation,
   saveWorkspaceSettings,
-  sendInvitationEmail,
   subscribeIncomingRequests,
   subscribeInvitations,
   subscribeMemberContacts,
@@ -69,6 +70,7 @@ import {
   subscribeTasks,
   subscribeWorkspaceSettings,
   syncAutomaticTatAlerts,
+  syncSuperAdminProfile,
   updateIncomingRequestStatus,
   updateSyncLogRetry,
   updateTaskDoc,
@@ -107,6 +109,9 @@ import {
   resolveHistoricalMemberName,
   ROLE_META,
   sortTasks,
+  SUPER_ADMIN_DESIGNATION,
+  SUPER_ADMIN_MEMBER_ID,
+  SUPER_ADMIN_OFFICIAL_EMAIL,
   TaskStageKey,
 } from './utils/taskHelpers';
 
@@ -170,6 +175,7 @@ export default function App() {
 
   const cleanedLegacyRef = useRef(false);
   const migratedUrgentRef = useRef(false);
+  const syncedSuperAdminRef = useRef(false);
   const checkedTatAlertIdsRef = useRef<Set<string>>(new Set());
   const existingNotificationIdsRef = useRef<Set<string>>(new Set());
   const inviteTokenRef = useRef(inviteTokenFromUrl);
@@ -301,6 +307,15 @@ export default function App() {
   }, [notifications]);
 
   useEffect(() => {
+    if (adminUser) return;
+    if (activeView === 'activity' || activeView === 'incoming') {
+      setActiveView('tasks');
+    }
+    setTeamModalOpen(false);
+    setAuditTask(null);
+  }, [adminUser, activeView]);
+
+  useEffect(() => {
     if (!authReady || !user || !userLink) return;
     const onListenerError = (message: string) => {
       if (!auth.currentUser) return;
@@ -312,16 +327,16 @@ export default function App() {
     const unsubMembers = subscribeMembers(setMembers, onListenerError);
     const unsubInvites = subscribeInvitations(adminUser, setInvitations, onListenerError);
     const unsubTasks = subscribeTasks(setTasks, onListenerError);
-    const unsubContacts = subscribeMemberContacts(canViewAll, setContactMap, onListenerError);
-    const unsubAudit = subscribeTaskAuditLogs(setAuditLogs, onListenerError);
+    const unsubContacts = subscribeMemberContacts(adminUser, setContactMap, onListenerError);
+    const unsubAudit = subscribeTaskAuditLogs(adminUser, setAuditLogs, onListenerError);
     const unsubNotifs = subscribeNotifications(
       currentMemberIdForSub,
       setNotifications,
       onListenerError
     );
-    const unsubIncoming = subscribeIncomingRequests(setIncomingRequests, onListenerError);
+    const unsubIncoming = subscribeIncomingRequests(adminUser, setIncomingRequests, onListenerError);
     const unsubSettings = subscribeWorkspaceSettings(setWorkspaceSettings, onListenerError);
-    const unsubSyncLogs = subscribeSyncLogs(setSyncLogs, onListenerError);
+    const unsubSyncLogs = subscribeSyncLogs(adminUser, setSyncLogs, onListenerError);
     return () => {
       unsubMembers();
       unsubInvites();
@@ -333,7 +348,7 @@ export default function App() {
       unsubSettings();
       unsubSyncLogs();
     };
-  }, [authReady, user, userLink, adminUser, canViewAll, currentMemberIdForSub]);
+  }, [authReady, user, userLink, adminUser, currentMemberIdForSub]);
 
   // Safe one-time cleanup removing legacy hardcoded demo profiles while preserving historical tasks & audit logs
   useEffect(() => {
@@ -351,14 +366,27 @@ export default function App() {
   }, [authReady, user, adminUser, members]);
 
   useEffect(() => {
-    if (!authReady || !user || !adminUser || migratedUrgentRef.current) return;
+    if (
+      !authReady ||
+      !user ||
+      userLink?.memberId !== SUPER_ADMIN_MEMBER_ID ||
+      syncedSuperAdminRef.current
+    ) {
+      return;
+    }
+    syncedSuperAdminRef.current = true;
+    void syncSuperAdminProfile(user);
+  }, [authReady, user, userLink]);
+
+  useEffect(() => {
+    if (!authReady || !user || !userLink || !adminUser || migratedUrgentRef.current) return;
     migratedUrgentRef.current = true;
     void migrateUrgentPrioritiesToHigh().then((count) => {
       if (count > 0) {
         showNotice(`Migrated ${count} legacy task/request priority item(s) to High.`);
       }
     });
-  }, [authReady, user, adminUser]);
+  }, [authReady, user, userLink, adminUser]);
 
   // Operational DA team members only (excludes Admin, Manager, and Director)
   const operationalMembers = useMemo(
@@ -373,22 +401,33 @@ export default function App() {
 
   const currentMember: TeamMember = useMemo(() => {
     const found = enrichedMembers.find((m) => m.id === userLink?.memberId);
-    if (found) return found;
+    if (found) {
+      if (found.id === SUPER_ADMIN_MEMBER_ID) {
+        return {
+          ...found,
+          designation: SUPER_ADMIN_DESIGNATION,
+          email:
+            found.email && found.email.endsWith('@hoora.me')
+              ? found.email
+              : SUPER_ADMIN_OFFICIAL_EMAIL,
+        };
+      }
+      return found;
+    }
+    const isSuper = userLink?.memberId === SUPER_ADMIN_MEMBER_ID;
     return {
       id: userLink?.memberId || (adminUser ? adminMemberId : 'mem_self'),
       workspaceId: 'hoora-tech',
       name: userLink?.displayName || user?.displayName || 'Team Member',
       role: effectiveRole,
-      designation: adminUser
-        ? 'Admin'
-        : effectiveRole === 'director'
-          ? 'Director'
-          : effectiveRole === 'manager'
-            ? 'Manager'
-            : 'Resource',
+      designation: isSuper
+        ? SUPER_ADMIN_DESIGNATION
+        : adminUser
+          ? 'Workspace Lead'
+          : 'Data Analyst',
       linkedUid: user?.uid || '',
       active: true,
-      email: user?.email || undefined,
+      email: isSuper ? SUPER_ADMIN_OFFICIAL_EMAIL : user?.email || undefined,
     };
   }, [enrichedMembers, userLink, user, adminUser, adminMemberId, effectiveRole]);
 
@@ -552,6 +591,7 @@ export default function App() {
   const handleSignOut = async () => {
     cleanedLegacyRef.current = false;
     migratedUrgentRef.current = false;
+    syncedSuperAdminRef.current = false;
     checkedTatAlertIdsRef.current.clear();
     await signOut(auth);
   };
@@ -815,6 +855,8 @@ export default function App() {
         isAdmin={adminUser}
         isReadOnly={isReadOnlyViewer}
         currentMemberName={currentMember.name}
+        currentDesignation={currentMember.designation}
+        currentEmail={currentMember.email}
         currentUserPhotoUrl={user.photoURL}
         currentRole={effectiveRole}
         pendingApprovalCount={pendingApprovalCount}
@@ -1145,7 +1187,7 @@ export default function App() {
                   setEditingTask(task);
                   setConvertingRequest(null);
                   setTaskModalOpen(true);
-                } else {
+                } else if (adminUser) {
                   setAuditTask(task);
                 }
               }}
@@ -1196,7 +1238,7 @@ export default function App() {
             />
           )}
 
-          {activeView === 'incoming' && (
+          {adminUser && activeView === 'incoming' && (
             <IncomingRequests
               requests={incomingRequests}
               syncLogs={syncLogs}
@@ -1407,8 +1449,29 @@ export default function App() {
             />
           )}
 
-          {activeView === 'activity' && (
-            <ActivityHistoryView logs={auditLogs} members={enrichedMembers} />
+          {adminUser && activeView === 'activity' && (
+            <ActivityHistoryView
+              logs={auditLogs}
+              members={enrichedMembers}
+              isAdmin={adminUser}
+              onClearHistory={async () => {
+                try {
+                  await clearAllAuditHistory();
+                  showNotice('Cleared all activity history records.');
+                } catch (err) {
+                  showError(err, 'Unable to clear activity history.');
+                }
+              }}
+              onResetWorkspace={async () => {
+                try {
+                  await resetWorkspaceFresh();
+                  setSelectedMemberId('all');
+                  showNotice('Workspace cleared for a fresh start.');
+                } catch (err) {
+                  showError(err, 'Unable to reset workspace.');
+                }
+              }}
+            />
           )}
 
           {activeView === 'team' && (
@@ -1478,13 +1541,16 @@ export default function App() {
         onSave={handleSaveTask}
       />
 
-      <TeamModal
-        isOpen={teamModalOpen}
-        members={enrichedMembers}
-        invitations={invitations}
-        isAdmin={adminUser}
-        onClose={() => setTeamModalOpen(false)}
-        onCreateAndSendInvitation={async (input) => {
+      {adminUser && (
+        <TeamModal
+          isOpen={teamModalOpen}
+          members={enrichedMembers}
+          invitations={invitations}
+          isAdmin={adminUser}
+          currentMemberId={currentMember.id}
+          currentUserUid={user.uid}
+          onClose={() => setTeamModalOpen(false)}
+        onCreateInvitation={async (input) => {
           try {
             const invitation = await createInvitation(input, {
               uid: user.uid,
@@ -1493,38 +1559,10 @@ export default function App() {
               role: effectiveRole,
             });
             const inviteUrl = buildInviteUrl(invitation.token);
-            const emailResult = await sendInvitationEmail(
-              invitation,
-              user,
-              inviteUrl
-            );
-            showNotice(
-              emailResult.sent
-                ? `Invitation sent to ${invitation.email}.`
-                : `Invitation link created for ${invitation.name}.`
-            );
-            return { invitation, inviteUrl, emailResult };
+            showNotice(`Invitation link created for ${invitation.name}.`);
+            return { invitation, inviteUrl };
           } catch (err) {
             showError(err, 'Unable to create invitation.');
-            throw err;
-          }
-        }}
-        onResendInvitation={async (invite) => {
-          try {
-            const inviteUrl = buildInviteUrl(invite.token);
-            const res = await sendInvitationEmail(invite, user, inviteUrl);
-            if (res.sent) {
-              showNotice(`Invitation email resent to ${invite.email}.`);
-            } else if (!res.configured) {
-              showNotice(
-                'Email delivery is not configured on this server; copy the invitation link below.'
-              );
-            } else {
-              showError(new Error(res.message), res.message);
-            }
-            return res;
-          } catch (err) {
-            showError(err, 'Unable to resend invitation.');
             throw err;
           }
         }}
@@ -1570,7 +1608,8 @@ export default function App() {
             showError(err, 'Unable to remove team member.');
           }
         }}
-      />
+        />
+      )}
 
       <TatSettingsModal
         isOpen={tatSettingsOpen}
@@ -1608,12 +1647,14 @@ export default function App() {
         }}
       />
 
-      <TaskAuditModal
-        task={auditTask}
-        logs={auditLogs}
-        members={enrichedMembers}
-        onClose={() => setAuditTask(null)}
-      />
+      {adminUser && (
+        <TaskAuditModal
+          task={auditTask}
+          logs={auditLogs}
+          members={enrichedMembers}
+          onClose={() => setAuditTask(null)}
+        />
+      )}
     </div>
   );
 }

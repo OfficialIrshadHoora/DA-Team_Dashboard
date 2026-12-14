@@ -17,7 +17,6 @@ import {
 import { TaskType, TeamMember, UserRole, WorkspaceView } from '../types';
 import {
   getInitials,
-  ROLE_META,
   TASK_TYPE_META,
   TASK_TYPE_ORDER,
 } from '../utils/taskHelpers';
@@ -35,6 +34,8 @@ interface SidebarProps {
   isAdmin: boolean;
   isReadOnly: boolean;
   currentMemberName: string;
+  currentDesignation: string;
+  currentEmail?: string;
   currentUserPhotoUrl: string | null;
   currentRole: UserRole;
   pendingApprovalCount: number;
@@ -59,8 +60,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isAdmin,
   isReadOnly,
   currentMemberName,
+  currentDesignation,
+  currentEmail,
   currentUserPhotoUrl,
-  currentRole,
+  currentRole: _currentRole,
   pendingApprovalCount,
   incomingRequestCount,
   onOpenTeamModal,
@@ -120,22 +123,30 @@ export const Sidebar: React.FC<SidebarProps> = ({
       badge: pendingApprovalCount > 0 ? pendingApprovalCount : undefined,
       icon: <CheckCircle2 className="w-4 h-4 shrink-0" />,
     },
-    {
-      id: 'incoming',
-      label: 'Incoming Requests',
-      badge: incomingRequestCount > 0 ? incomingRequestCount : undefined,
-      icon: <Inbox className="w-4 h-4 shrink-0" />,
-    },
+    ...(isAdmin
+      ? [
+          {
+            id: 'incoming' as WorkspaceView,
+            label: 'Incoming Requests',
+            badge: incomingRequestCount > 0 ? incomingRequestCount : undefined,
+            icon: <Inbox className="w-4 h-4 shrink-0" />,
+          },
+        ]
+      : []),
     {
       id: 'reports',
       label: 'Performance Report',
       icon: <BarChart3 className="w-4 h-4 shrink-0" />,
     },
-    {
-      id: 'activity',
-      label: 'Activity History',
-      icon: <History className="w-4 h-4 shrink-0" />,
-    },
+    ...(isAdmin
+      ? [
+          {
+            id: 'activity' as WorkspaceView,
+            label: 'Activity History',
+            icon: <History className="w-4 h-4 shrink-0" />,
+          },
+        ]
+      : []),
     {
       id: 'team',
       label: 'Team Roster',
@@ -424,14 +435,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <img
                 src={currentUserPhotoUrl}
                 alt={currentMemberName}
-                title={`${currentMemberName} (${ROLE_META[currentRole]?.label || 'Resource'})`}
+                title={currentDesignation ? `${currentMemberName} · ${currentDesignation}` : currentMemberName}
                 referrerPolicy="no-referrer"
                 onError={() => setPhotoFailed(true)}
                 className="w-8 h-8 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
               />
             ) : (
               <span
-                title={`${currentMemberName} (${ROLE_META[currentRole]?.label || 'Resource'})`}
+                title={currentDesignation ? `${currentMemberName} · ${currentDesignation}` : currentMemberName}
                 className="w-8 h-8 rounded-full bg-yellow-100 dark:bg-yellow-400/20 border border-yellow-300/80 dark:border-yellow-500/30 text-slate-900 dark:text-yellow-300 text-xs font-semibold flex items-center justify-center shrink-0"
               >
                 {getInitials(currentMemberName)}
@@ -470,9 +481,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
                   {currentMemberName}
                 </div>
-                <div className="mt-0.5 text-xs font-normal text-slate-500 dark:text-slate-400 truncate">
-                  {ROLE_META[currentRole]?.label || 'Resource'}
-                </div>
+                {currentDesignation && (
+                  <div className="mt-0.5 text-xs font-normal text-slate-500 dark:text-slate-400 truncate">
+                    {currentDesignation}
+                  </div>
+                )}
+                {currentEmail && (
+                  <div
+                    className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500 truncate"
+                    title={currentEmail}
+                  >
+                    {currentEmail}
+                  </div>
+                )}
               </div>
             </div>
             <button

@@ -8,6 +8,7 @@ import {
   getEffectiveInvitationStatus,
   getInitials,
   isOperationalResourceMember,
+  PRIMARY_ADMIN_MEMBER_ID,
   ROLE_META,
   sortTasks,
 } from '../utils/taskHelpers';
@@ -64,7 +65,7 @@ export const TeamOverview: React.FC<TeamOverviewProps> = ({
             Hoora DA Team Directory
           </h2>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-            Active workspace accounts and operational task workload. Admin, Manager, and Director accounts hold governance/view-only roles and are excluded from task assignment metrics.
+            Active Hoora Data Analytics team directory, designations, and live task workload.
           </p>
         </div>
         {isAdmin && (
@@ -85,8 +86,8 @@ export const TeamOverview: React.FC<TeamOverviewProps> = ({
             <thead>
               <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/90 text-xs font-semibold text-slate-500 dark:text-slate-400">
                 <th className="py-2.5 px-4">Member</th>
-                <th className="py-2.5 px-3 whitespace-nowrap">Role</th>
-                <th className="py-2.5 px-3 whitespace-nowrap">Account</th>
+                {isAdmin && <th className="py-2.5 px-3 whitespace-nowrap">Access</th>}
+                {isAdmin && <th className="py-2.5 px-3 whitespace-nowrap">Account</th>}
                 <th className="py-2.5 px-3 text-right whitespace-nowrap">Total</th>
                 <th className="py-2.5 px-3 text-right whitespace-nowrap">Allotted</th>
                 <th className="py-2.5 px-3 text-right whitespace-nowrap">In Progress</th>
@@ -99,7 +100,7 @@ export const TeamOverview: React.FC<TeamOverviewProps> = ({
               {members.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={9}
+                    colSpan={isAdmin ? 9 : 7}
                     className="py-10 px-4 text-center text-sm text-slate-500 dark:text-slate-400"
                   >
                     No team members registered yet. Invite members via Team Access.
@@ -140,7 +141,7 @@ export const TeamOverview: React.FC<TeamOverviewProps> = ({
                               </div>
                               <div className="text-xs text-slate-500 dark:text-slate-400">
                                 {member.designation}
-                                {member.email ? ` · ${member.email}` : ''}
+                                {isAdmin && member.email ? ` · ${member.email}` : ''}
                               </div>
                             </div>
                           </button>
@@ -155,26 +156,34 @@ export const TeamOverview: React.FC<TeamOverviewProps> = ({
                               </div>
                               <div className="text-xs text-slate-500 dark:text-slate-400">
                                 {member.designation}
-                                {member.email ? ` · ${member.email}` : ''}
+                                {isAdmin && member.email ? ` · ${member.email}` : ''}
                               </div>
                             </div>
                           </div>
                         )}
                       </td>
-                      <td className="py-2.5 px-3 text-xs font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                        {ROLE_META[member.role]?.label || 'Resource'}
-                      </td>
-                      <td className="py-2.5 px-3 text-xs whitespace-nowrap">
-                        {member.linkedUid ? (
-                          <span className="text-emerald-700 dark:text-emerald-400 font-medium">
-                            Active
-                          </span>
-                        ) : (
-                          <span className="text-amber-700 dark:text-amber-400 font-medium">
-                            Invited
-                          </span>
-                        )}
-                      </td>
+                      {isAdmin && (
+                        <td className="py-2.5 px-3 text-xs font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                          {member.id === PRIMARY_ADMIN_MEMBER_ID
+                            ? 'Super Admin'
+                            : member.role === 'admin'
+                              ? 'Admin'
+                              : 'Resource'}
+                        </td>
+                      )}
+                      {isAdmin && (
+                        <td className="py-2.5 px-3 text-xs whitespace-nowrap">
+                          {member.linkedUid ? (
+                            <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                              Active
+                            </span>
+                          ) : (
+                            <span className="text-amber-700 dark:text-amber-400 font-medium">
+                              Invited
+                            </span>
+                          )}
+                        </td>
+                      )}
                       <td className="py-2.5 px-3 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100">
                         {isResource ? stages.officialTotal : '—'}
                       </td>
@@ -199,9 +208,7 @@ export const TeamOverview: React.FC<TeamOverviewProps> = ({
                       <td className="py-2.5 px-4 align-middle text-xs sm:text-sm text-slate-600 dark:text-slate-400">
                         {!isResource ? (
                           <span className="text-xs text-slate-400 dark:text-slate-500">
-                            {member.role === 'admin'
-                              ? 'Workspace Admin'
-                              : 'View-only leadership'}
+                            Super Admin
                           </span>
                         ) : nextOpen ? (
                           <span className="truncate block max-w-[240px]">
