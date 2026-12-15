@@ -58,17 +58,17 @@
     },
     "TeamInvitation": {
       "title": "TeamInvitation",
-      "description": "Unique, time-limited, single-use invitation for onboarding a new Admin or Resource with a verified email.",
+      "description": "Unique, time-limited, single-use invitation for onboarding a new Admin or Resource (email-verified or open approval-link claim).",
       "type": "object",
       "properties": {
         "token": { "type": "string", "minLength": 16, "maxLength": 128 },
         "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64 },
         "memberId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "name": { "type": "string", "minLength": 1, "maxLength": 100 },
-        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "email": { "type": "string", "maxLength": 200 },
         "designation": { "type": "string", "minLength": 1, "maxLength": 100 },
         "role": { "type": "string", "enum": ["admin", "resource", "manager", "director"] },
-        "status": { "type": "string", "enum": ["pending", "sent", "accepted", "expired", "revoked"] },
+        "status": { "type": "string", "enum": ["pending", "sent", "claimed", "accepted", "expired", "revoked"] },
         "invitedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "invitedByName": { "type": "string", "minLength": 1, "maxLength": 100 },
         "expiresAtMs": { "type": "number" },
@@ -332,7 +332,7 @@
     },
     "/invitations/{token}": {
       "schema": { "$ref": "#/entities/TeamInvitation" },
-      "description": "Single-use, time-limited, email-verified invitations for onboarding new members."
+      "description": "Single-use, time-limited invitations (email-verified or open link claimed + Admin approved)."
     },
     "/tasks/{taskId}": {
       "schema": { "$ref": "#/entities/Task" },

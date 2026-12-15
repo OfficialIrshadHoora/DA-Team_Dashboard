@@ -147,12 +147,14 @@ service cloud.firestore {
       data.workspaceId == 'hoora-tech' &&
       data.memberId is string && data.memberId.size() >= 1 && data.memberId.size() <= 128 &&
       data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
-      data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
-      isValidEmail(data.email) &&
+      data.email is string && data.email.size() <= 200 && (
+        (data.email == '' && data.status in ['pending', 'sent', 'expired', 'revoked']) ||
+        isValidEmail(data.email)
+      ) &&
       data.designation is string && data.designation.size() >= 1 && data.designation.size() <= 100 &&
       isNotSuperAdminDesignation(data.designation) &&
       data.role in ['admin', 'resource', 'manager', 'director'] &&
-      data.status in ['pending', 'sent', 'accepted', 'expired', 'revoked'] &&
+      data.status in ['pending', 'sent', 'claimed', 'accepted', 'expired', 'revoked'] &&
       data.invitedByUid is string && data.invitedByUid.size() >= 1 && data.invitedByUid.size() <= 128 &&
       data.invitedByName is string && data.invitedByName.size() >= 1 && data.invitedByName.size() <= 100 &&
       data.expiresAtMs is number && data.expiresAtMs > 0 &&
@@ -378,21 +380,35 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Unique, Time-Limited, Single-Use, Email-Verified Invitations
+    // Unique, Time-Limited, Single-Use Invitations (email-verified or open claim + Admin approval)
     match /invitations/{token} {
       allow get: if isValidId(token) && isVerifiedUser() && (
         isAdmin() || (
           resource != null &&
-          existing().workspaceId == 'hoora-tech' &&
-          request.auth.token.email is string &&
-          existing().email.lower() == request.auth.token.email.lower()
+          existing().workspaceId == 'hoora-tech' && (
+            (
+              existing().email != '' &&
+              request.auth.token.email is string &&
+              existing().email.lower() == request.auth.token.email.lower()
+            ) || (
+              existing().email == '' &&
+              existing().status in ['pending', 'sent']
+            ) || (
+              existing().acceptedByUid != '' &&
+              existing().acceptedByUid == request.auth.uid
+            )
+          )
         )
       );
       allow list: if isVerifiedUser() &&
         resource.data.workspaceId == 'hoora-tech' && (
           isAdmin() || (
+            resource.data.email != '' &&
             request.auth.token.email is string &&
             resource.data.email == request.auth.token.email.lower()
+          ) || (
+            resource.data.acceptedByUid != '' &&
+            resource.data.acceptedByUid == request.auth.uid
           )
         );
       allow create: if isValidId(token) && isAdmin() && isValidInvitation(incoming()) &&
@@ -409,16 +425,21 @@ service cloud.firestore {
         incoming().token == existing().token &&
         incoming().workspaceId == existing().workspaceId &&
         incoming().memberId == existing().memberId &&
-        incoming().email == existing().email &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isAdmin() || (
+          (
+            isAdmin() &&
+            incoming().email == existing().email
+          ) || (
+            // Email-locked invitation: immediate acceptance by matching verified Google email
             isVerifiedUser() &&
             resource != null &&
             existing().workspaceId == 'hoora-tech' &&
+            existing().email != '' &&
             request.auth.token.email is string &&
             isValidEmail(request.auth.token.email) &&
             existing().email.lower() == request.auth.token.email.lower() &&
+            incoming().email == existing().email &&
             existing().status in ['pending', 'sent'] &&
             existing().expiresAt > request.time &&
             existing().acceptedByUid == '' &&
@@ -436,6 +457,33 @@ service cloud.firestore {
             incoming().createdAtMs == existing().createdAtMs &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'acceptedByUid', 'acceptedAtMs', 'updatedAt'
+            ])
+          ) || (
+            // Open approval-link invitation: verified Google user claims token once; Admin must approve
+            isVerifiedUser() &&
+            resource != null &&
+            existing().workspaceId == 'hoora-tech' &&
+            existing().email == '' &&
+            request.auth.token.email is string &&
+            isValidEmail(request.auth.token.email) &&
+            existing().status in ['pending', 'sent'] &&
+            existing().expiresAt > request.time &&
+            existing().acceptedByUid == '' &&
+            incoming().status == 'claimed' &&
+            incoming().email == request.auth.token.email.lower() &&
+            incoming().acceptedByUid == request.auth.uid &&
+            incoming().acceptedAtMs > 0 &&
+            incoming().name == existing().name &&
+            incoming().designation == existing().designation &&
+            incoming().role == existing().role &&
+            incoming().invitedByUid == existing().invitedByUid &&
+            incoming().invitedByName == existing().invitedByName &&
+            incoming().expiresAtMs == existing().expiresAtMs &&
+            incoming().expiresAt == existing().expiresAt &&
+            incoming().sentAtMs == existing().sentAtMs &&
+            incoming().createdAtMs == existing().createdAtMs &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'email', 'acceptedByUid', 'acceptedAtMs', 'updatedAt'
             ])
           )
         );
@@ -546,6 +594,7 @@ service cloud.firestore {
             exists(/databases/$(database)/documents/invitations/$(incoming().inviteToken)) &&
             get(/databases/$(database)/documents/invitations/$(incoming().inviteToken)).data.status in ['pending', 'sent'] &&
             get(/databases/$(database)/documents/invitations/$(incoming().inviteToken)).data.expiresAt > request.time &&
+            get(/databases/$(database)/documents/invitations/$(incoming().inviteToken)).data.email != '' &&
             get(/databases/$(database)/documents/invitations/$(incoming().inviteToken)).data.email.lower() == request.auth.token.email.lower() &&
             getAfter(/databases/$(database)/documents/invitations/$(incoming().inviteToken)).data.status == 'accepted' &&
             getAfter(/databases/$(database)/documents/invitations/$(incoming().inviteToken)).data.acceptedByUid == request.auth.uid &&

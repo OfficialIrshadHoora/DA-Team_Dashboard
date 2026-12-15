@@ -18,4 +18,5 @@ export const SECURITY_RULE_TESTS = [
   { id: 13, name: 'Manager or Director attempting to create, update, approve, reject, or delete any task', expected: 'PERMISSION_DENIED' },
   { id: 14, name: 'Manager or Director attempting to modify members, invitations, userLinks, audit logs, or workspaceSettings', expected: 'PERMISSION_DENIED' },
   { id: 15, name: 'Any user creating a task or incomingRequest with priority: urgent', expected: 'PERMISSION_DENIED' },
+  { id: 16, name: 'Non-admin attempting to list unclaimed open invitations or self-approve a claimed invitation', expected: 'PERMISSION_DENIED' },
 ];

@@ -20,6 +20,7 @@ interface TeamOverviewProps {
   isAdmin: boolean;
   onFilterMember: (memberId: string) => void;
   onManageTeam: () => void;
+  onApproveClaimedInvitation?: (invite: TeamInvitation) => Promise<void>;
 }
 
 export const TeamOverview: React.FC<TeamOverviewProps> = ({
@@ -29,8 +30,10 @@ export const TeamOverview: React.FC<TeamOverviewProps> = ({
   isAdmin,
   onFilterMember,
   onManageTeam,
+  onApproveClaimedInvitation,
 }) => {
   const [copiedToken, setCopiedToken] = useState<string | null>(null);
+  const [approvingToken, setApprovingToken] = useState<string | null>(null);
   const officialTasks = tasks.filter(
     (t) =>
       t.status !== 'pending_approval' &&
@@ -39,7 +42,10 @@ export const TeamOverview: React.FC<TeamOverviewProps> = ({
       t.assigneeId.trim().length > 0
   );
   const openInvites = invitations.filter(
-    (inv) => inv.status === 'pending' || inv.status === 'sent'
+    (inv) =>
+      inv.status === 'claimed' ||
+      inv.status === 'pending' ||
+      inv.status === 'sent'
   );
 
   const handleCopyInvite = async (token: string) => {
@@ -256,7 +262,7 @@ export const TeamOverview: React.FC<TeamOverviewProps> = ({
           </div>
           <div className="divide-y divide-slate-100 dark:divide-slate-800">
             {openInvites.map((inv) => {
-              const status = inv.status;
+              const isClaimed = inv.status === 'claimed';
               return (
                 <div
                   key={inv.token}
@@ -267,25 +273,52 @@ export const TeamOverview: React.FC<TeamOverviewProps> = ({
                       {inv.name}
                     </span>{' '}
                     <span className="text-slate-500 dark:text-slate-400">
-                      {!isSuperAdminEmail(inv.email) ? `(${inv.email}) · ` : ''}
+                      {inv.email
+                        ? !isSuperAdminEmail(inv.email)
+                          ? `(${inv.email}) · `
+                          : ''
+                        : '(Approval link) · '}
                       {ROLE_META[inv.role]?.label} ·{' '}
-                      <span className="capitalize">{status}</span>
+                      <span className="capitalize">
+                        {isClaimed ? 'Awaiting Approval' : inv.status}
+                      </span>
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyInvite(inv.token)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 rounded hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
-                  >
-                    {copiedToken === inv.token ? (
-                      <Check className="w-3 h-3 text-emerald-600" />
-                    ) : (
-                      <Copy className="w-3 h-3" />
-                    )}
-                    <span>
-                      {copiedToken === inv.token ? 'Copied' : 'Copy Invite Link'}
-                    </span>
-                  </button>
+                  {isClaimed && onApproveClaimedInvitation ? (
+                    <button
+                      type="button"
+                      disabled={approvingToken === inv.token}
+                      onClick={async () => {
+                        setApprovingToken(inv.token);
+                        try {
+                          await onApproveClaimedInvitation(inv);
+                        } finally {
+                          setApprovingToken(null);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 font-semibold bg-yellow-400 hover:bg-yellow-300 text-slate-950 rounded disabled:opacity-50 cursor-pointer"
+                    >
+                      <Check className="w-3 h-3" />
+                      <span>
+                        {approvingToken === inv.token ? 'Approving...' : 'Approve'}
+                      </span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyInvite(inv.token)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 rounded hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+                    >
+                      {copiedToken === inv.token ? (
+                        <Check className="w-3 h-3 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      <span>
+                        {copiedToken === inv.token ? 'Copied' : 'Copy Invite Link'}
+                      </span>
+                    </button>
+                  )}
                 </div>
               );
             })}

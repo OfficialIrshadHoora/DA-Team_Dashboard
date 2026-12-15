@@ -3,6 +3,7 @@ import { User } from 'firebase/auth';
 import {
   AlertCircle,
   CheckCircle2,
+  Clock,
   KeyRound,
   LogIn,
   LogOut,
@@ -43,6 +44,7 @@ interface AuthGateProps {
   onSignIn: () => void;
   onVerifyInvitationToken: (rawInput: string) => Promise<void>;
   onAcceptInvitation: (invite: TeamInvitation) => Promise<void>;
+  onClaimInvitation: (invite: TeamInvitation) => Promise<void>;
   onSignOut: () => void;
 }
 
@@ -57,6 +59,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   onSignIn,
   onVerifyInvitationToken,
   onAcceptInvitation,
+  onClaimInvitation,
   onSignOut,
 }) => {
   const [tokenInput, setTokenInput] = useState(inviteTokenFromUrl);
@@ -111,8 +114,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             <div className="mt-4 p-3 rounded-lg bg-yellow-50 dark:bg-yellow-400/10 border border-yellow-300 dark:border-yellow-500/30 flex items-start gap-2.5 text-xs text-slate-800 dark:text-yellow-200">
               <MailCheck className="w-4 h-4 text-amber-600 dark:text-yellow-400 shrink-0 mt-0.5" />
               <span>
-                An invitation link was detected. Sign in with the Google account
-                matching your invitation email to activate your access.
+                An invitation link was detected. Sign in with your Google account
+                to activate or claim your workspace access.
               </span>
             </div>
           )}
@@ -156,10 +159,19 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     const effectiveStatus = activeInvitation
       ? getEffectiveInvitationStatus(activeInvitation)
       : null;
+    const isOpenInvite = Boolean(
+      activeInvitation && activeInvitation.email.trim().length === 0
+    );
     const canAccept =
       Boolean(activeInvitation) &&
+      !isOpenInvite &&
       (effectiveStatus === 'pending' || effectiveStatus === 'sent') &&
       activeInvitation?.email.toLowerCase() === user.email?.toLowerCase();
+    const canClaim =
+      Boolean(activeInvitation) &&
+      isOpenInvite &&
+      (effectiveStatus === 'pending' || effectiveStatus === 'sent');
+    const isClaimedWaiting = effectiveStatus === 'claimed';
 
     return (
       <div className="min-h-screen bg-slate-50/70 dark:bg-slate-950 flex items-center justify-center p-6 transition-colors">
@@ -210,12 +222,14 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 </div>
                 <span
                   className={`text-xs font-semibold capitalize ${
-                    canAccept
+                    canAccept || canClaim
                       ? 'text-emerald-700 dark:text-emerald-400'
-                      : 'text-red-600 dark:text-red-400'
+                      : isClaimedWaiting
+                        ? 'text-amber-700 dark:text-amber-400'
+                        : 'text-red-600 dark:text-red-400'
                   }`}
                 >
-                  {effectiveStatus}
+                  {isClaimedWaiting ? 'Awaiting Approval' : effectiveStatus}
                 </span>
               </div>
 
@@ -268,6 +282,46 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                       : `Accept Invitation as ${ROLE_META[activeInvitation.role]?.label}`}
                   </span>
                 </button>
+              ) : canClaim ? (
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    disabled={accepting}
+                    onClick={async () => {
+                      setLocalError(null);
+                      setAccepting(true);
+                      try {
+                        await onClaimInvitation(activeInvitation);
+                      } catch (err) {
+                        setLocalError(
+                          err instanceof Error
+                            ? err.message
+                            : 'Unable to claim invitation.'
+                        );
+                      } finally {
+                        setAccepting(false);
+                      }
+                    }}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-slate-950 bg-yellow-400 hover:bg-yellow-300 rounded-md transition-colors disabled:opacity-60 cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>
+                      {accepting
+                        ? 'Submitting Request...'
+                        : `Request Access as ${ROLE_META[activeInvitation.role]?.label}`}
+                    </span>
+                  </button>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    This links your Google account ({user.email}) to this invite for 1-click Admin approval.
+                  </p>
+                </div>
+              ) : isClaimedWaiting ? (
+                <div className="p-3 rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200">
+                  <Clock className="w-4 h-4 text-amber-600 dark:text-yellow-400 shrink-0 mt-0.5" />
+                  <span>
+                    Access requested with <strong>{activeInvitation.email}</strong>. You will enter the workspace automatically as soon as your Admin clicks Approve.
+                  </span>
+                </div>
               ) : (
                 <p className="text-xs text-red-600 dark:text-red-400">
                   {effectiveStatus === 'expired'

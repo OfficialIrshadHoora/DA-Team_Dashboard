@@ -39,6 +39,7 @@ export type WorkspaceView =
 export type InvitationStatus =
   | 'pending'
   | 'sent'
+  | 'claimed'
   | 'accepted'
   | 'expired'
   | 'revoked';

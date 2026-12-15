@@ -39,6 +39,7 @@ interface TeamModalProps {
     inviteUrl: string;
   }>;
   onRevokeInvitation: (invite: TeamInvitation) => Promise<void>;
+  onApproveClaimedInvitation: (invite: TeamInvitation) => Promise<void>;
   onUpdateRole: (
     member: TeamMember,
     role: SelectableTeamRole
@@ -49,6 +50,7 @@ interface TeamModalProps {
 const INVITE_STATUS_STYLES: Record<string, string> = {
   pending: 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800',
   sent: 'text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-800',
+  claimed: 'text-amber-800 dark:text-yellow-300 bg-yellow-50 dark:bg-yellow-400/15 border-yellow-300 dark:border-yellow-500/40',
   accepted: 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800',
   revoked: 'text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900',
 };
@@ -69,6 +71,7 @@ export const TeamModal: React.FC<TeamModalProps> = ({
   onClose,
   onCreateInvitation,
   onRevokeInvitation,
+  onApproveClaimedInvitation,
   onUpdateRole,
   onRemoveMember,
 }) => {
@@ -105,12 +108,12 @@ export const TeamModal: React.FC<TeamModalProps> = ({
     e.preventDefault();
     const cleanEmail = email.trim().toLowerCase();
     const cleanDesignation = designation.trim() || 'Data Analyst';
-    if (!name.trim() || !cleanEmail) return;
-    if (!isValidEmail(cleanEmail)) {
-      setEmailError('Enter a valid email address.');
+    if (!name.trim()) return;
+    if (cleanEmail && !isValidEmail(cleanEmail)) {
+      setEmailError('Enter a valid email address, or leave it blank for an approval link.');
       return;
     }
-    if (isSuperAdminEmail(cleanEmail)) {
+    if (cleanEmail && isSuperAdminEmail(cleanEmail)) {
       setEmailError('This email address is reserved for the Super Admin account.');
       return;
     }
@@ -130,7 +133,9 @@ export const TeamModal: React.FC<TeamModalProps> = ({
       });
       setLastCreatedBanner({
         inviteUrl: result.inviteUrl,
-        message: `Invite link ready for ${result.invitation.name} (${result.invitation.email}). Copy and share it directly.`,
+        message: result.invitation.email
+          ? `Invite link ready for ${result.invitation.name} (${result.invitation.email}). Copy and share it directly.`
+          : `Approval link ready for ${result.invitation.name}. Share it directly — once they sign in with Google to claim it, click Approve below.`,
       });
       setName('');
       setDesignation('');
@@ -209,14 +214,13 @@ export const TeamModal: React.FC<TeamModalProps> = ({
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                   <input
                     type="email"
-                    required
                     maxLength={200}
                     value={email}
                     onChange={(e) => {
                       setEmail(e.target.value);
                       if (emailError) setEmailError(null);
                     }}
-                    placeholder="Enter Google email address (e.g. name@gmail.com)"
+                    placeholder="Google email (optional — leave blank for approval link)"
                     className={`flex-1 px-3 py-2 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border rounded-md focus:outline-none ${
                       emailError
                         ? 'border-red-500 focus:border-red-500'
@@ -236,7 +240,7 @@ export const TeamModal: React.FC<TeamModalProps> = ({
                   <p className="text-xs text-red-600 dark:text-red-400">{emailError}</p>
                 ) : (
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Any valid Google-authenticated email address is supported. Only 1 Super Admin is permitted.
+                    Enter a Google email for instant link access, or leave blank to create an approval link (employee signs in with Google, then you approve with 1 click).
                   </p>
                 )}
               </div>
@@ -282,6 +286,7 @@ export const TeamModal: React.FC<TeamModalProps> = ({
               <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-md">
                 {invitations.map((inv) => {
                   const status = inv.status === 'expired' ? 'pending' : inv.status;
+                  const isClaimed = status === 'claimed';
                   const isOpenInvite = status === 'pending' || status === 'sent';
                   const inviteUrl = buildInviteUrl(inv.token);
                   const busy = busyToken === inv.token;
@@ -298,16 +303,57 @@ export const TeamModal: React.FC<TeamModalProps> = ({
                               INVITE_STATUS_STYLES[status] || ''
                             }`}
                           >
-                            {status}
+                            {isClaimed ? 'Awaiting Approval' : status}
                           </span>
                         </div>
                         <div className="text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                          {!isSuperAdminEmail(inv.email) ? `${inv.email} · ` : ''}
+                          {inv.email
+                            ? !isSuperAdminEmail(inv.email)
+                              ? `${inv.email} · `
+                              : ''
+                            : 'Approval link · '}
                           {ROLE_META[inv.role]?.label}
                         </div>
                       </div>
 
-                      {isOpenInvite && (
+                      {isClaimed ? (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              setBusyToken(inv.token);
+                              try {
+                                await onApproveClaimedInvitation(inv);
+                              } finally {
+                                setBusyToken(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 font-semibold text-slate-950 bg-yellow-400 hover:bg-yellow-300 rounded disabled:opacity-50 cursor-pointer"
+                            title="Approve workspace access for this Google account"
+                          >
+                            <Check className="w-3 h-3" />
+                            <span>{busy ? 'Approving...' : 'Approve'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              setBusyToken(inv.token);
+                              try {
+                                await onRevokeInvitation(inv);
+                              } finally {
+                                setBusyToken(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded disabled:opacity-50 cursor-pointer"
+                            title="Decline and revoke invitation"
+                          >
+                            <XCircle className="w-3 h-3" />
+                            <span>Decline</span>
+                          </button>
+                        </div>
+                      ) : isOpenInvite && (
                         <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             type="button"

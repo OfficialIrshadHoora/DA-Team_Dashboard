@@ -5,6 +5,7 @@ import {
   signOut,
   User,
 } from 'firebase/auth';
+import { doc, onSnapshot } from 'firebase/firestore';
 import {
   Menu,
   Moon,
@@ -32,12 +33,14 @@ import { TatSettingsModal } from './components/TatSettingsModal';
 import { buildInviteUrl, TeamModal } from './components/TeamModal';
 import { TeamOverview } from './components/TeamOverview';
 import { useTheme } from './context/ThemeContext';
-import { auth, googleProvider } from './firebase';
+import { auth, db, googleProvider } from './firebase';
 import {
   acceptInvitation,
+  approveClaimedInvitation,
   approveTaskRequest,
   cancelPendingRequest,
   checkAdminBootstrapEligibility,
+  claimOpenInvitation,
   cleanupRemovedDemoProfiles,
   clearAllAuditHistory,
   createIncomingRequest,
@@ -45,6 +48,7 @@ import {
   createTaskDoc,
   deleteTaskDoc,
   ensureAdminSetup,
+  fetchClaimedInvitationForUid,
   fetchInvitationForUser,
   fetchPendingInvitationForEmail,
   fetchUserLink,
@@ -97,6 +101,7 @@ import {
   TeamInvitation,
   TeamMember,
   UserLink,
+  UserRole,
   WorkspaceSettings,
   WorkspaceView,
 } from './types';
@@ -273,8 +278,14 @@ export default function App() {
             if (lookup.errorReason) {
               setInviteLookupError(lookup.errorReason);
             }
-          } else if (firebaseUser.email) {
-            const matchedInvite = await fetchPendingInvitationForEmail(firebaseUser.email);
+          } else {
+            let matchedInvite: TeamInvitation | null = null;
+            if (firebaseUser.email) {
+              matchedInvite = await fetchPendingInvitationForEmail(firebaseUser.email);
+            }
+            if (!matchedInvite) {
+              matchedInvite = await fetchClaimedInvitationForUid(firebaseUser.uid);
+            }
             setActiveInvitation(matchedInvite);
           }
         }
@@ -289,6 +300,71 @@ export default function App() {
 
     return unsubscribe;
   }, []);
+
+  useEffect(() => {
+    if (!authReady || !user || !invitationRequired) return;
+
+    const unsubLink = onSnapshot(
+      doc(db, 'userLinks', user.uid),
+      (snap) => {
+        if (!snap.exists()) return;
+        const d = snap.data() as Record<string, unknown>;
+        const link: UserLink = {
+          uid: String(d.uid || user.uid),
+          workspaceId: String(d.workspaceId || 'hoora-tech'),
+          memberId: String(d.memberId || ''),
+          role: (d.role as UserRole) || 'resource',
+          displayName: String(d.displayName || user.displayName || 'Team Member'),
+          inviteToken: d.inviteToken ? String(d.inviteToken) : undefined,
+        };
+        setUserLink(link);
+        setInvitationRequired(false);
+        setActiveInvitation(null);
+        setInviteLookupError(null);
+        setInviteTokenFromUrl('');
+        showNotice(`Welcome to Hoora Technologies, ${link.displayName}.`);
+      },
+      () => {
+        // Ignore transient listener errors while awaiting approval
+      }
+    );
+
+    const activeToken = activeInvitation?.token;
+    const activeStatus = activeInvitation?.status;
+    const unsubInvite = activeToken
+      ? onSnapshot(
+          doc(db, 'invitations', activeToken),
+          (snap) => {
+            if (!snap.exists()) {
+              setActiveInvitation(null);
+              return;
+            }
+            const data = snap.data() as Record<string, unknown>;
+            if (String(data.status || '') !== activeStatus) {
+              void fetchInvitationForUser(activeToken).then((lookup) => {
+                setActiveInvitation(lookup.invitation);
+                if (lookup.errorReason) {
+                  setInviteLookupError(lookup.errorReason);
+                }
+              });
+            }
+          },
+          () => {
+            setActiveInvitation((cur) =>
+              cur?.token === activeToken ? null : cur
+            );
+            setInviteLookupError(
+              'This invitation has been revoked or is no longer active.'
+            );
+          }
+        )
+      : undefined;
+
+    return () => {
+      unsubLink();
+      unsubInvite?.();
+    };
+  }, [authReady, user, invitationRequired, activeInvitation?.token, activeInvitation?.status]);
 
   const adminUser = isUserAdmin(user, userLink);
   const isReadOnlyViewer = isUserReadOnlyViewer(user, userLink);
@@ -675,6 +751,39 @@ export default function App() {
     showNotice(`Welcome to Hoora Technologies, ${link.displayName}.`);
   };
 
+  const handleClaimInvitation = async (invite: TeamInvitation) => {
+    if (!user) return;
+    const claimed = await claimOpenInvitation(user, invite);
+    setActiveInvitation(claimed);
+    setInviteLookupError(null);
+    setInviteTokenFromUrl('');
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('invite')) {
+        url.searchParams.delete('invite');
+        window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+      }
+    } catch {
+      // Ignore history errors
+    }
+    showNotice('Access request submitted. Waiting for Admin approval.');
+  };
+
+  const handleApproveClaimedInvitation = async (invite: TeamInvitation) => {
+    if (!user || !adminUser) return;
+    try {
+      await approveClaimedInvitation(invite, {
+        uid: user.uid,
+        memberId: currentMember.id,
+        name: currentMember.name,
+        role: effectiveRole,
+      });
+      showNotice(`Approved workspace access for ${invite.name}.`);
+    } catch (err) {
+      showError(err, 'Unable to approve invitation.');
+    }
+  };
+
   const nextTaskCode = (offset = 0) => {
     const nums = tasks
       .map((t) => Number(t.taskCode.replace(/\D/g, '')))
@@ -848,6 +957,7 @@ export default function App() {
         onSignIn={handleSignIn}
         onVerifyInvitationToken={handleVerifyInvitationToken}
         onAcceptInvitation={handleAcceptInvitation}
+        onClaimInvitation={handleClaimInvitation}
         onSignOut={handleSignOut}
       />
     );
@@ -1538,6 +1648,9 @@ export default function App() {
               onManageTeam={() => {
                 if (adminUser) setTeamModalOpen(true);
               }}
+              onApproveClaimedInvitation={
+                adminUser ? handleApproveClaimedInvitation : undefined
+              }
             />
           )}
         </main>
@@ -1625,11 +1738,12 @@ export default function App() {
               name: currentMember.name,
               role: effectiveRole,
             });
-            showNotice(`Revoked invitation for ${invite.email}.`);
+            showNotice(`Revoked invitation for ${invite.email || invite.name}.`);
           } catch (err) {
             showError(err, 'Unable to revoke invitation.');
           }
         }}
+        onApproveClaimedInvitation={handleApproveClaimedInvitation}
         onUpdateRole={async (member, role: SelectableTeamRole) => {
           try {
             await updateTeamMemberRole(member, role, {

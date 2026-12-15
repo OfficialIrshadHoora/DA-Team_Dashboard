@@ -515,14 +515,18 @@ export async function createInvitation(
 ): Promise<TeamInvitation> {
   const cleanName = input.name.trim().slice(0, 100);
   const cleanEmail = input.email.trim().toLowerCase().slice(0, 200);
+  const hasEmail = cleanEmail.length > 0;
   const cleanDesignation = (input.designation.trim() || 'Data Analyst').slice(0, 100);
   const safeRole: SelectableTeamRole =
     input.role === 'admin' ? 'admin' : 'resource';
 
-  if (!cleanName || !isValidEmail(cleanEmail)) {
-    throw new Error('A valid full name and email address are required.');
+  if (!cleanName) {
+    throw new Error('A valid full name is required.');
   }
-  if (isSuperAdminEmail(cleanEmail)) {
+  if (hasEmail && !isValidEmail(cleanEmail)) {
+    throw new Error('Enter a valid email address, or leave it blank for an approval link.');
+  }
+  if (hasEmail && isSuperAdminEmail(cleanEmail)) {
     throw new Error('This email address is reserved for the Super Admin account.');
   }
   if (/super\s*admin/i.test(cleanDesignation)) {
@@ -530,19 +534,21 @@ export async function createInvitation(
   }
 
   try {
-    const existingContactQ = query(
-      collection(db, 'memberContacts'),
-      where('email', '==', cleanEmail),
-      limit(1)
-    );
-    const existingContactSnap = await getDocs(existingContactQ);
-    if (!existingContactSnap.empty) {
-      const existingMemberId = String(
-        existingContactSnap.docs[0].data().memberId || existingContactSnap.docs[0].id
+    if (hasEmail) {
+      const existingContactQ = query(
+        collection(db, 'memberContacts'),
+        where('email', '==', cleanEmail),
+        limit(1)
       );
-      const existingMemberSnap = await getDoc(doc(db, 'members', existingMemberId));
-      if (existingMemberSnap.exists() && existingMemberSnap.data().linkedUid) {
-        throw new Error(`An active team member with email "${cleanEmail}" already exists.`);
+      const existingContactSnap = await getDocs(existingContactQ);
+      if (!existingContactSnap.empty) {
+        const existingMemberId = String(
+          existingContactSnap.docs[0].data().memberId || existingContactSnap.docs[0].id
+        );
+        const existingMemberSnap = await getDoc(doc(db, 'members', existingMemberId));
+        if (existingMemberSnap.exists() && existingMemberSnap.data().linkedUid) {
+          throw new Error(`An active team member with email "${cleanEmail}" already exists.`);
+        }
       }
     }
 
@@ -568,12 +574,14 @@ export async function createInvitation(
       updatedAt: serverTimestamp(),
     });
 
-    batch.set(doc(db, 'memberContacts', memberId), {
-      memberId,
-      linkedUid: '',
-      email: cleanEmail,
-      updatedAt: serverTimestamp(),
-    });
+    if (hasEmail) {
+      batch.set(doc(db, 'memberContacts', memberId), {
+        memberId,
+        linkedUid: '',
+        email: cleanEmail,
+        updatedAt: serverTimestamp(),
+      });
+    }
 
     batch.set(doc(db, 'invitations', token), {
       token,
@@ -611,7 +619,9 @@ export async function createInvitation(
         intendedAssigneeName: cleanName,
         fromStatus: '',
         toStatus: safeRole,
-        note: `Issued single-use ${ROLE_META[safeRole].label} invitation for ${cleanName} (${cleanEmail})`,
+        note: hasEmail
+          ? `Issued single-use ${ROLE_META[safeRole].label} invitation for ${cleanName} (${cleanEmail})`
+          : `Issued open approval-link ${ROLE_META[safeRole].label} invitation for ${cleanName}`,
       },
       now
     );
@@ -637,10 +647,10 @@ export async function createInvitation(
       updatedAtMs: now,
     };
   } catch (error) {
-    if (error instanceof Error && (error.message.includes('already exists') || error.message.includes('valid full name'))) {
+    if (error instanceof Error && (error.message.includes('already exists') || error.message.includes('valid full name') || error.message.includes('valid email'))) {
       throw error;
     }
-    handleFirestoreError(error, OperationType.CREATE, `invitations/${cleanEmail}`);
+    handleFirestoreError(error, OperationType.CREATE, `invitations/${cleanEmail || cleanName}`);
   }
 }
 
@@ -663,7 +673,10 @@ export async function revokeInvitation(
     const memberSnap = await getDoc(doc(db, 'members', invite.memberId));
     if (memberSnap.exists() && !memberSnap.data().linkedUid) {
       batch.delete(doc(db, 'members', invite.memberId));
-      batch.delete(doc(db, 'memberContacts', invite.memberId));
+      const contactSnap = await getDoc(doc(db, 'memberContacts', invite.memberId));
+      if (contactSnap.exists()) {
+        batch.delete(doc(db, 'memberContacts', invite.memberId));
+      }
     }
 
     addAuditLogToBatch(
@@ -681,7 +694,9 @@ export async function revokeInvitation(
         intendedAssigneeName: invite.name,
         fromStatus: invite.status,
         toStatus: 'revoked',
-        note: `Revoked invitation for ${invite.name} (${invite.email})`,
+        note: invite.email
+          ? `Revoked invitation for ${invite.name} (${invite.email})`
+          : `Revoked open approval-link invitation for ${invite.name}`,
       },
       Date.now()
     );
@@ -745,6 +760,29 @@ export async function fetchPendingInvitationForEmail(
   }
 }
 
+export async function fetchClaimedInvitationForUid(
+  uid?: string | null
+): Promise<TeamInvitation | null> {
+  if (!uid) return null;
+  try {
+    const q = query(
+      collection(db, 'invitations'),
+      where('workspaceId', '==', WORKSPACE_ID),
+      where('acceptedByUid', '==', uid),
+      limit(10)
+    );
+    const snap = await getDocs(q);
+    if (snap.empty) return null;
+    const claimed = snap.docs
+      .map((d) => mapInvitationDoc(d.id, d.data() as Record<string, unknown>))
+      .filter((inv) => inv.status === 'claimed')
+      .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+    return claimed[0] || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchInvitationForUser(
   token: string
 ): Promise<{ invitation: TeamInvitation | null; errorReason?: string }> {
@@ -763,8 +801,149 @@ export async function fetchInvitationForUser(
     return {
       invitation: null,
       errorReason:
-        'This invitation could not be verified for your signed-in email address. Make sure you sign in with the exact invited Google account.',
+        'This invitation link has already been claimed or is restricted to another Google account.',
     };
+  }
+}
+
+export async function claimOpenInvitation(
+  user: User,
+  invite: TeamInvitation
+): Promise<TeamInvitation> {
+  if (!user.emailVerified || !user.email || !isValidEmail(user.email)) {
+    throw new Error('A verified Google account email is required to claim an invitation.');
+  }
+  if (isSuperAdminEmail(user.email)) {
+    throw new Error('Super Admin accounts do not need to claim an invitation.');
+  }
+  if (invite.email.trim().length > 0) {
+    throw new Error('This invitation requires matching the invited email directly.');
+  }
+  if (invite.status !== 'pending' && invite.status !== 'sent') {
+    throw new Error(`This invitation is ${invite.status} and cannot be claimed.`);
+  }
+  if (invite.expiresAtMs > 0 && Date.now() >= invite.expiresAtMs) {
+    throw new Error('This invitation link has expired. Ask the Workspace Admin for a new invitation.');
+  }
+
+  const cleanEmail = user.email.trim().toLowerCase().slice(0, 200);
+  const now = Date.now();
+  try {
+    await updateDoc(doc(db, 'invitations', invite.token), {
+      status: 'claimed',
+      email: cleanEmail,
+      acceptedByUid: user.uid,
+      acceptedAtMs: now,
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      ...invite,
+      status: 'claimed',
+      email: cleanEmail,
+      acceptedByUid: user.uid,
+      acceptedAtMs: now,
+      updatedAtMs: now,
+    };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message.toLowerCase() : '';
+    if (msg.includes('permission') || msg.includes('insufficient')) {
+      throw new Error('This invitation link has already been claimed or is no longer active.');
+    }
+    handleFirestoreError(error, OperationType.UPDATE, `invitations/${invite.token}`);
+  }
+}
+
+export async function approveClaimedInvitation(
+  invite: TeamInvitation,
+  actorContext: {
+    uid: string;
+    memberId: string;
+    name: string;
+    role: UserRole;
+  }
+): Promise<void> {
+  if (invite.status !== 'claimed' || !invite.acceptedByUid || !isValidEmail(invite.email)) {
+    throw new Error('Only a claimed invitation with a verified Google email can be approved.');
+  }
+  const cleanEmail = invite.email.trim().toLowerCase().slice(0, 200);
+  if (isSuperAdminEmail(cleanEmail)) {
+    throw new Error('This email address is reserved for the Super Admin account.');
+  }
+
+  try {
+    const [memberSnap, userLinkSnap] = await Promise.all([
+      getDoc(doc(db, 'members', invite.memberId)),
+      getDoc(doc(db, 'userLinks', invite.acceptedByUid)),
+    ]);
+
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'invitations', invite.token), {
+      status: 'accepted',
+      updatedAt: serverTimestamp(),
+    });
+
+    if (memberSnap.exists()) {
+      batch.update(doc(db, 'members', invite.memberId), {
+        linkedUid: invite.acceptedByUid,
+        active: true,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(doc(db, 'members', invite.memberId), {
+        workspaceId: WORKSPACE_ID,
+        name: invite.name.slice(0, 100),
+        role: invite.role,
+        designation: invite.designation.slice(0, 100),
+        linkedUid: invite.acceptedByUid,
+        active: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    batch.set(doc(db, 'memberContacts', invite.memberId), {
+      memberId: invite.memberId,
+      linkedUid: invite.acceptedByUid,
+      email: cleanEmail,
+      updatedAt: serverTimestamp(),
+    });
+
+    if (!userLinkSnap.exists()) {
+      batch.set(doc(db, 'userLinks', invite.acceptedByUid), {
+        uid: invite.acceptedByUid,
+        workspaceId: WORKSPACE_ID,
+        memberId: invite.memberId,
+        role: invite.role,
+        displayName: invite.name.slice(0, 100),
+        inviteToken: invite.token,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    addAuditLogToBatch(
+      batch,
+      {
+        taskId: invite.memberId,
+        taskCode: 'TEAM',
+        taskTitle: invite.name,
+        action: 'member_added',
+        actorUid: actorContext.uid,
+        actorMemberId: actorContext.memberId,
+        actorName: actorContext.name,
+        actorRole: actorContext.role,
+        intendedAssigneeId: invite.memberId,
+        intendedAssigneeName: invite.name,
+        fromStatus: 'claimed',
+        toStatus: 'accepted',
+        note: `Approved workspace access for ${invite.name} (${cleanEmail}) as ${ROLE_META[invite.role]?.label || invite.role}`,
+      },
+      Date.now()
+    );
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `invitations/${invite.token}`);
   }
 }
 
@@ -775,8 +954,8 @@ export async function acceptInvitation(
   if (!user.emailVerified || !user.email || !isValidEmail(user.email)) {
     throw new Error('A verified Google account email is required to accept an invitation.');
   }
-  if (user.email.trim().toLowerCase() !== invite.email.trim().toLowerCase()) {
-    throw new Error(`Please sign in with ${invite.email} to accept this invitation.`);
+  if (!invite.email || user.email.trim().toLowerCase() !== invite.email.trim().toLowerCase()) {
+    throw new Error(`Please sign in with ${invite.email || 'your invited email'} to accept this invitation.`);
   }
   if (invite.status !== 'pending' && invite.status !== 'sent') {
     throw new Error(`This invitation is ${invite.status} and cannot be used.`);
