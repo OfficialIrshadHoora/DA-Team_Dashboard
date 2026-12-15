@@ -4,6 +4,8 @@ import {
   CalendarDays,
   CheckCircle2,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
   History,
   Inbox,
   LayoutGrid,
@@ -18,6 +20,8 @@ import { TaskType, TeamMember, UserRole, WorkspaceView } from '../types';
 import {
   getInitials,
   isSuperAdminEmail,
+  PRIMARY_ADMIN_MEMBER_ID,
+  ROLE_META,
   TASK_TYPE_META,
   TASK_TYPE_ORDER,
 } from '../utils/taskHelpers';
@@ -34,6 +38,8 @@ interface SidebarProps {
   onSelectType: (type: 'all' | TaskType) => void;
   isAdmin: boolean;
   isReadOnly: boolean;
+  currentMemberId: string;
+  currentUserUid: string;
   currentMemberName: string;
   currentDesignation: string;
   currentEmail?: string;
@@ -60,6 +66,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectType,
   isAdmin,
   isReadOnly,
+  currentMemberId,
+  currentUserUid,
   currentMemberName,
   currentDesignation,
   currentEmail,
@@ -73,6 +81,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCloseMobile,
 }) => {
   const [photoFailed, setPhotoFailed] = useState(false);
+  const [everyoneDirectoryOpen, setEveryoneDirectoryOpen] = useState(false);
   const [desktopCollapsed, setDesktopCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true';
@@ -154,6 +163,33 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: <Users className="w-4 h-4 shrink-0" />,
     },
   ];
+
+  const isSuperAdminRecord = (m: TeamMember) =>
+    m.id === PRIMARY_ADMIN_MEMBER_ID ||
+    (m.role === 'admin' && m.designation.trim().toLowerCase() === 'super admin');
+
+  const isCurrentLoggedInRecord = (m: TeamMember) =>
+    m.id === currentMemberId ||
+    (Boolean(m.linkedUid) && m.linkedUid === currentUserUid);
+
+  // Only successfully joined and active workspace members (excludes pending invitations)
+  const joinedActiveMembers = members
+    .filter(
+      (m) =>
+        (m.active === true && Boolean(m.linkedUid && m.linkedUid.trim().length > 0)) ||
+        (isSuperAdminRecord(m) && m.active !== false)
+    )
+    .sort((a, b) => {
+      const aSuper = isSuperAdminRecord(a) ? 0 : 1;
+      const bSuper = isSuperAdminRecord(b) ? 0 : 1;
+      if (aSuper !== bSuper) return aSuper - bSuper;
+      return a.name.localeCompare(b.name);
+    });
+
+  // Default TEAM visibility: always Super Admin + currently logged-in member (deduplicated)
+  const defaultVisibleMembers = joinedActiveMembers.filter(
+    (m) => isSuperAdminRecord(m) || isCurrentLoggedInRecord(m)
+  );
 
   const handleNav = (view: WorkspaceView) => {
     onSelectView(view);
@@ -318,58 +354,110 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <div className="space-y-0.5">
               <button
                 type="button"
+                aria-expanded={everyoneDirectoryOpen}
                 onClick={() => {
+                  const hadSpecificMember = selectedMemberId !== 'all';
+                  setEveryoneDirectoryOpen((prev) => !prev);
                   onSelectMember('all');
                   if (
+                    hadSpecificMember &&
                     activeView !== 'tasks' &&
                     activeView !== 'daily' &&
                     activeView !== 'calendar'
                   ) {
                     onSelectView('tasks');
                   }
-                  onCloseMobile();
                 }}
-                className={`w-full flex items-center gap-2.5 px-2.5 py-1.5 text-sm rounded-md transition-colors cursor-pointer ${
-                  selectedMemberId === 'all'
+                className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-sm rounded-md transition-colors cursor-pointer ${
+                  selectedMemberId === 'all' || everyoneDirectoryOpen
                     ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 font-semibold'
                     : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
                 }`}
               >
-                <Users className="w-4 h-4 text-slate-400 dark:text-slate-500 shrink-0" />
-                <span className="truncate">Everyone</span>
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <Users className="w-4 h-4 text-slate-400 dark:text-slate-500 shrink-0" />
+                  <span className="truncate">Everyone</span>
+                </span>
+                {everyoneDirectoryOpen ? (
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
+                )}
               </button>
-              {members.map((m) => {
-                const active = selectedMemberId === m.id;
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => {
-                      onSelectMember(m.id);
-                      if (
-                        activeView !== 'tasks' &&
-                        activeView !== 'daily' &&
-                        activeView !== 'calendar'
-                      ) {
-                        onSelectView('tasks');
+
+              {everyoneDirectoryOpen ? (
+                <div
+                  role="list"
+                  aria-label="Complete team directory"
+                  className="ml-2.5 pl-2 border-l border-slate-200 dark:border-slate-800 space-y-0.5 py-0.5"
+                >
+                  {joinedActiveMembers.map((m) => {
+                    const roleSubtitle = isSuperAdminRecord(m)
+                      ? 'Super Admin'
+                      : m.designation || ROLE_META[m.role]?.label || 'Resource';
+                    return (
+                      <div
+                        key={m.id}
+                        role="listitem"
+                        title={`${m.name} · ${roleSubtitle}`}
+                        className="w-full flex items-center gap-2 px-2 py-1.5 text-sm rounded-md text-slate-600 dark:text-slate-300"
+                      >
+                        <span className="w-5 h-5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-semibold text-slate-700 dark:text-slate-300 flex items-center justify-center shrink-0">
+                          {getInitials(m.name)}
+                        </span>
+                        <span className="min-w-0 flex-1 leading-tight">
+                          <span className="block truncate text-xs font-medium text-slate-800 dark:text-slate-200">
+                            {m.name}
+                          </span>
+                          <span className="block truncate text-[11px] text-slate-400 dark:text-slate-500">
+                            {roleSubtitle}
+                          </span>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                defaultVisibleMembers.map((m) => {
+                  const active = selectedMemberId === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      title={
+                        isSuperAdminRecord(m)
+                          ? `${m.name} · Super Admin`
+                          : m.designation
+                            ? `${m.name} · ${m.designation}`
+                            : m.name
                       }
-                      onCloseMobile();
-                    }}
-                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-sm rounded-md transition-colors cursor-pointer ${
-                      active
-                        ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 font-semibold'
-                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2 min-w-0">
-                      <span className="w-5 h-5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-semibold text-slate-700 dark:text-slate-300 flex items-center justify-center shrink-0">
-                        {getInitials(m.name)}
+                      onClick={() => {
+                        onSelectMember(m.id);
+                        if (
+                          activeView !== 'tasks' &&
+                          activeView !== 'daily' &&
+                          activeView !== 'calendar'
+                        ) {
+                          onSelectView('tasks');
+                        }
+                        onCloseMobile();
+                      }}
+                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-sm rounded-md transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 font-semibold'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <span className="w-5 h-5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-semibold text-slate-700 dark:text-slate-300 flex items-center justify-center shrink-0">
+                          {getInitials(m.name)}
+                        </span>
+                        <span className="truncate">{m.name}</span>
                       </span>
-                      <span className="truncate">{m.name}</span>
-                    </span>
-                  </button>
-                );
-              })}
+                    </button>
+                  );
+                })
+              )}
             </div>
           </div>
         )}

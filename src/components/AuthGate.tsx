@@ -10,7 +10,6 @@ import {
 } from 'lucide-react';
 import { TeamInvitation } from '../types';
 import {
-  formatTimestamp,
   getEffectiveInvitationStatus,
   isSuperAdminEmail,
   ROLE_META,
@@ -237,12 +236,6 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                   <div className="text-slate-400 dark:text-slate-500">Designation</div>
                   <div className="font-medium text-slate-700 dark:text-slate-300 mt-0.5">
                     {activeInvitation.designation}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-400 dark:text-slate-500">Expires</div>
-                  <div className="font-medium text-slate-700 dark:text-slate-300 mt-0.5 tabular-nums">
-                    {formatTimestamp(activeInvitation.expiresAtMs)}
                   </div>
                 </div>
               </div>

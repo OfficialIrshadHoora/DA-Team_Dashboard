@@ -13,8 +13,6 @@ import {
   TeamMember,
 } from '../types';
 import {
-  formatTimestamp,
-  getEffectiveInvitationStatus,
   getInitials,
   isSuperAdminEmail,
   isValidEmail,
@@ -52,7 +50,6 @@ const INVITE_STATUS_STYLES: Record<string, string> = {
   pending: 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800',
   sent: 'text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-800',
   accepted: 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800',
-  expired: 'text-slate-600 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700',
   revoked: 'text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900',
 };
 
@@ -284,7 +281,7 @@ export const TeamModal: React.FC<TeamModalProps> = ({
               </p>
               <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-md">
                 {invitations.map((inv) => {
-                  const status = getEffectiveInvitationStatus(inv);
+                  const status = inv.status === 'expired' ? 'pending' : inv.status;
                   const isOpenInvite = status === 'pending' || status === 'sent';
                   const inviteUrl = buildInviteUrl(inv.token);
                   const busy = busyToken === inv.token;
@@ -306,8 +303,7 @@ export const TeamModal: React.FC<TeamModalProps> = ({
                         </div>
                         <div className="text-slate-500 dark:text-slate-400 truncate mt-0.5">
                           {!isSuperAdminEmail(inv.email) ? `${inv.email} · ` : ''}
-                          {ROLE_META[inv.role]?.label} · Expires{' '}
-                          {formatTimestamp(inv.expiresAtMs)}
+                          {ROLE_META[inv.role]?.label}
                         </div>
                       </div>
 

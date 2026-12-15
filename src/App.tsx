@@ -856,13 +856,15 @@ export default function App() {
         activeView={activeView}
         onSelectView={setActiveView}
         onGoHomeRefresh={handleGoHomeRefresh}
-        members={operationalMembers}
+        members={enrichedMembers}
         selectedMemberId={selectedMemberId}
         onSelectMember={setSelectedMemberId}
         selectedType={selectedType}
         onSelectType={setSelectedType}
         isAdmin={adminUser}
         isReadOnly={isReadOnlyViewer}
+        currentMemberId={currentMember.id}
+        currentUserUid={user.uid}
         currentMemberName={currentMember.name}
         currentDesignation={currentMember.designation}
         currentEmail={
