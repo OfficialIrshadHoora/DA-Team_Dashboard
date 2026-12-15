@@ -87,13 +87,18 @@ export const SELECTABLE_TEAM_ROLES: Array<{
   },
 ];
 
-export function isLegacyRemovedMember(member: { id?: string; name?: string; role?: UserRole }): boolean {
+export function isLegacyRemovedMember(member: {
+  id?: string;
+  name?: string;
+  role?: UserRole;
+  linkedUid?: string;
+}): boolean {
   if (member.role === 'admin') return false;
+  if (member.linkedUid && member.linkedUid.trim().length > 0) return false;
   if (member.id && REMOVED_LEGACY_MEMBER_IDS.has(member.id.toLowerCase())) {
     return true;
   }
-  const norm = (member.name || '').trim().toLowerCase();
-  return REMOVED_LEGACY_MEMBER_NAMES.has(norm);
+  return false;
 }
 
 export function isReadOnlyRole(role?: UserRole | null): boolean {

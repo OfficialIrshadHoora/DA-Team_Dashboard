@@ -313,7 +313,9 @@ export async function ensureAdminSetup(user: User): Promise<UserLink> {
 export async function cleanupRemovedDemoProfiles(
   members: TeamMember[]
 ): Promise<number> {
-  const targets = members.filter((m) => isLegacyRemovedMember(m));
+  const targets = members.filter(
+    (m) => isLegacyRemovedMember(m) && !m.linkedUid
+  );
   if (targets.length === 0) return 0;
 
   try {
@@ -331,6 +333,123 @@ export async function cleanupRemovedDemoProfiles(
     console.warn('Legacy demo profile cleanup skipped or partial:', error);
     return 0;
   }
+}
+
+export async function reconcileAcceptedInvitations(
+  invitations: TeamInvitation[],
+  members: TeamMember[]
+): Promise<number> {
+  let restoredCount = 0;
+
+  for (const inv of invitations) {
+    if (
+      inv.status !== 'accepted' ||
+      !inv.memberId ||
+      !inv.acceptedByUid ||
+      !isValidEmail(inv.email) ||
+      isSuperAdminEmail(inv.email) ||
+      inv.memberId === DEFAULT_ADMIN_MEMBER_ID
+    ) {
+      continue;
+    }
+
+    const existing = members.find((m) => m.id === inv.memberId);
+    if (
+      existing &&
+      existing.active === true &&
+      existing.linkedUid === inv.acceptedByUid
+    ) {
+      continue;
+    }
+
+    try {
+      // Do not resurrect a member who was explicitly removed by an Admin
+      const removalLogsSnap = await getDocs(
+        query(
+          collection(db, 'taskAuditLogs'),
+          where('workspaceId', '==', WORKSPACE_ID),
+          where('taskId', '==', inv.memberId),
+          limit(10)
+        )
+      );
+      const wasExplicitlyRemoved = removalLogsSnap.docs.some((d) => {
+        const data = d.data();
+        return data.action === 'member_removed' && data.toStatus === 'removed';
+      });
+      if (wasExplicitlyRemoved) continue;
+
+      const memberRef = doc(db, 'members', inv.memberId);
+      const userLinkRef = doc(db, 'userLinks', inv.acceptedByUid);
+      const [memberSnap, userLinkSnap] = await Promise.all([
+        getDoc(memberRef),
+        getDoc(userLinkRef),
+      ]);
+
+      if (
+        memberSnap.exists() &&
+        memberSnap.data().active === true &&
+        memberSnap.data().linkedUid === inv.acceptedByUid &&
+        userLinkSnap.exists()
+      ) {
+        continue;
+      }
+
+      const safeRole: SelectableTeamRole =
+        inv.role === 'admin' ? 'admin' : 'resource';
+      const cleanName = (inv.name || 'Team Member').trim().slice(0, 100);
+      const cleanDesignation = (inv.designation || 'Data Analyst').trim().slice(0, 100);
+      const cleanEmail = inv.email.trim().toLowerCase().slice(0, 200);
+
+      const batch = writeBatch(db);
+      if (!memberSnap.exists()) {
+        batch.set(memberRef, {
+          workspaceId: WORKSPACE_ID,
+          name: cleanName,
+          role: safeRole,
+          designation: /super\s*admin/i.test(cleanDesignation)
+            ? 'Data Analyst'
+            : cleanDesignation,
+          linkedUid: inv.acceptedByUid,
+          active: true,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.update(memberRef, {
+          linkedUid: inv.acceptedByUid,
+          active: true,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      batch.set(doc(db, 'memberContacts', inv.memberId), {
+        memberId: inv.memberId,
+        linkedUid: inv.acceptedByUid,
+        email: cleanEmail,
+        updatedAt: serverTimestamp(),
+      });
+
+      if (!userLinkSnap.exists()) {
+        batch.set(userLinkRef, {
+          uid: inv.acceptedByUid,
+          workspaceId: WORKSPACE_ID,
+          memberId: inv.memberId,
+          role: safeRole,
+          displayName: cleanName,
+          inviteToken: inv.token,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
+      restoredCount += 1;
+    } catch (error) {
+      console.warn(`Unable to reconcile accepted member ${inv.memberId}:`, error);
+    }
+  }
+
+  return restoredCount;
 }
 
 export function subscribeInvitations(
@@ -1111,12 +1230,30 @@ export async function removeTeamMember(
     const memberName = snap.exists() ? String(snap.data().name || memberId) : memberId;
     const prevRole = snap.exists() ? String(snap.data().role || 'resource') : 'resource';
 
+    const relatedInvitesSnap = await getDocs(
+      query(
+        collection(db, 'invitations'),
+        where('workspaceId', '==', WORKSPACE_ID),
+        where('memberId', '==', memberId),
+        limit(10)
+      )
+    );
+
     const batch = writeBatch(db);
     batch.delete(memberRef);
     batch.delete(doc(db, 'memberContacts', memberId));
     if (linkedUid) {
       batch.delete(doc(db, 'userLinks', linkedUid));
     }
+    relatedInvitesSnap.docs.forEach((invDoc) => {
+      const invStatus = String(invDoc.data().status || '');
+      if (invStatus !== 'revoked') {
+        batch.update(invDoc.ref, {
+          status: 'revoked',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
     if (actorContext) {
       addAuditLogToBatch(
         batch,

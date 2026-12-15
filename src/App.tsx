@@ -54,6 +54,7 @@ import {
   markAllNotificationsRead,
   markNotificationRead,
   migrateUrgentPrioritiesToHigh,
+  reconcileAcceptedInvitations,
   recordSyncLog,
   rejectTaskRequest,
   removeTeamMember,
@@ -178,6 +179,7 @@ export default function App() {
   const cleanedLegacyRef = useRef(false);
   const migratedUrgentRef = useRef(false);
   const syncedSuperAdminRef = useRef(false);
+  const checkedAcceptedInvitesRef = useRef<Set<string>>(new Set());
   const checkedTatAlertIdsRef = useRef<Set<string>>(new Set());
   const existingNotificationIdsRef = useRef<Set<string>>(new Set());
   const inviteTokenRef = useRef(inviteTokenFromUrl);
@@ -373,6 +375,38 @@ export default function App() {
       }
     });
   }, [authReady, user, adminUser, members]);
+
+  // Restore any accepted invitation whose member/userLink doc is missing (e.g., cleared before name-guard fix)
+  useEffect(() => {
+    if (
+      !authReady ||
+      !user ||
+      !adminUser ||
+      members.length === 0 ||
+      invitations.length === 0
+    ) {
+      return;
+    }
+    const pendingToVerify = invitations.filter(
+      (inv) =>
+        inv.status === 'accepted' &&
+        !checkedAcceptedInvitesRef.current.has(inv.token)
+    );
+    if (pendingToVerify.length === 0) return;
+
+    pendingToVerify.forEach((inv) =>
+      checkedAcceptedInvitesRef.current.add(inv.token)
+    );
+    void reconcileAcceptedInvitations(pendingToVerify, members).then(
+      (restoredCount) => {
+        if (restoredCount > 0) {
+          showNotice(
+            `Restored ${restoredCount} accepted workspace member profile(s).`
+          );
+        }
+      }
+    );
+  }, [authReady, user, adminUser, members, invitations]);
 
   useEffect(() => {
     if (
@@ -601,6 +635,7 @@ export default function App() {
     cleanedLegacyRef.current = false;
     migratedUrgentRef.current = false;
     syncedSuperAdminRef.current = false;
+    checkedAcceptedInvitesRef.current.clear();
     checkedTatAlertIdsRef.current.clear();
     await signOut(auth);
   };
