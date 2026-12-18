@@ -2,12 +2,13 @@ import {
   IncomingAnalyticsRequest,
   TaskItem,
   TaskPriority,
-  TaskSource,
   TaskStatus,
   TaskType,
-  TeamMember,
 } from '../types';
-import { getOperationalMembers } from '../utils/taskHelpers';
+
+export const MS_FORMS_OFFICIAL_URL = 'https://forms.cloud.microsoft/r/0qZeAgMqej';
+export const MS_FORMS_EMBED_URL =
+  'https://forms.cloud.microsoft/Pages/ResponsePage.aspx?id=bMKQ6YkUA0i38twc9MrAvzAPvVZS7PRMjnA1wNJiVQRUNzlMSDROVU8xS0xZQ1dJT0lBRkw5TTZOSy4u&embed=true';
 
 /**
  * Hoora Launchpad Webhook Payload Schema (Integration-Ready Contract)
@@ -30,6 +31,40 @@ export interface LaunchpadWebhookPayload {
   createdAt?: string;
 }
 
+export interface MicrosoftFormsWebhookPayload {
+  responseId?: string;
+  submissionId?: string;
+  id?: string;
+  title?: string;
+  requestTitle?: string;
+  subject?: string;
+  summary?: string;
+  description?: string;
+  details?: string;
+  requestDetails?: string;
+  requesterName?: string;
+  responderName?: string;
+  submittedBy?: string;
+  responderEmail?: string;
+  requestingTeam?: string;
+  requesterTeam?: string;
+  team?: string;
+  department?: string;
+  priority?: string;
+  urgency?: string;
+  taskType?: string;
+  category?: string;
+  requestType?: string;
+  submittedAt?: string;
+  submitDate?: string;
+  tatHours?: number;
+  slaHours?: number;
+  deadline?: string;
+  responseUrl?: string;
+  answers?: Array<{ question?: string; answer?: string }> | Record<string, unknown>;
+  [key: string]: unknown;
+}
+
 export interface NormalizedIncomingTicket {
   externalTicketId: string;
   sourceSystem: 'hoora_launchpad';
@@ -43,9 +78,32 @@ export interface NormalizedIncomingTicket {
   suggestedTatLabel: string;
 }
 
+export interface NormalizedMicrosoftFormTask {
+  externalTicketId: string;
+  externalSource: 'microsoft_forms';
+  title: string;
+  description: string;
+  requesterName: string;
+  requesterTeam: string;
+  priority: TaskPriority;
+  taskType: TaskType;
+  tatLabel: string;
+  tatDeadlineMs: number;
+  submittedAtMs: number;
+  externalUrl: string;
+  submittedResponseSummary: string;
+}
+
 export function normalizePriority(raw?: string): TaskPriority {
   const val = (raw || '').trim().toLowerCase();
-  if (val === 'high' || val === 'urgent' || val === 'blocker' || val === 'critical' || val === 'p0' || val === 'p1') {
+  if (
+    val === 'high' ||
+    val === 'urgent' ||
+    val === 'blocker' ||
+    val === 'critical' ||
+    val === 'p0' ||
+    val === 'p1'
+  ) {
     return 'high';
   }
   if (val === 'low' || val === 'p3') return 'low';
@@ -71,6 +129,20 @@ export function normalizeTaskType(raw?: string): TaskType {
     return 'bigger';
   }
   return 'regular';
+}
+
+function sanitizeSafeHttpUrl(raw: unknown, fallback: string): string {
+  const val = String(raw || '').trim();
+  if (!val) return fallback;
+  try {
+    const parsed = new URL(val);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString().slice(0, 500);
+    }
+  } catch {
+    // Ignore invalid URL
+  }
+  return fallback;
 }
 
 export function normalizeLaunchpadWebhookPayload(
@@ -126,14 +198,17 @@ export function normalizeLaunchpadWebhookPayload(
       sourceSystem: 'hoora_launchpad',
       title: title.slice(0, 200),
       description: String(parsed.description || '').trim().slice(0, 1000),
-      requesterName: String(parsed.reporter?.name || 'Launchpad User').trim().slice(0, 100),
-      requesterTeam: String(parsed.reporter?.team || 'Hoora Product').trim().slice(0, 100),
-      priority: normalizePriority(parsed.priority),
-      ticketUrl: String(
-        parsed.url || `https://launchpad.hoora.online/browse/${externalTicketId}`
-      )
+      requesterName: String(parsed.reporter?.name || 'Launchpad User')
         .trim()
-        .slice(0, 500),
+        .slice(0, 100),
+      requesterTeam: String(parsed.reporter?.team || 'Hoora Product')
+        .trim()
+        .slice(0, 100),
+      priority: normalizePriority(parsed.priority),
+      ticketUrl: sanitizeSafeHttpUrl(
+        parsed.url,
+        `https://launchpad.hoora.online/browse/${encodeURIComponent(externalTicketId)}`
+      ),
       suggestedTaskType: normalizeTaskType(parsed.category),
       suggestedTatLabel,
     },
@@ -145,274 +220,220 @@ export function normalizeLaunchpadWebhookPayload(
   };
 }
 
-/**
- * Standardized Google Sheets Export Schema (CSV)
- * Designed for idempotent round-trip export & import without duplicate entries.
- */
-export const GOOGLE_SHEETS_HEADERS = [
-  'Task Code',
-  'Title',
-  'Description',
-  'Task Type',
-  'Source',
-  'Priority',
-  'Status',
-  'Approval Status',
-  'Assignee',
-  'Intended Assignee',
-  'Assigned / Requested By',
-  'TAT Label',
-  'TAT Deadline ISO',
-  'Update Note',
-  'Delay Reason',
-  'Improvement Note',
-  'External Source',
-  'External Ticket ID',
-  'External URL',
-];
-
-export function exportTasksToGoogleSheetsCsv(tasks: TaskItem[]): string {
-  const escape = (val: unknown) => `"${String(val ?? '').replace(/"/g, '""')}"`;
-  const rows = tasks.map((t) => [
-    t.taskCode,
-    t.title,
-    t.description,
-    t.taskType,
-    t.source,
-    t.priority,
-    t.status,
-    t.approvalStatus,
-    t.assigneeName,
-    t.intendedAssigneeName,
-    t.requestedByName || t.allottedByName,
-    t.tatLabel,
-    t.tatDeadlineMs ? new Date(t.tatDeadlineMs).toISOString() : '',
-    t.updateNote,
-    t.delayReason,
-    t.improvementNote,
-    t.externalSource,
-    t.externalTicketId,
-    t.externalUrl,
-  ]);
-
-  return [GOOGLE_SHEETS_HEADERS, ...rows]
-    .map((line) => line.map(escape).join(','))
-    .join('\n');
-}
-
-export interface SheetImportCandidate {
-  rowNumber: number;
-  taskCode: string;
-  externalTicketId: string;
-  title: string;
-  description: string;
-  taskType: TaskType;
-  source: TaskSource;
-  priority: TaskPriority;
-  assigneeId: string;
-  assigneeName: string;
-  tatLabel: string;
-  tatDeadlineMs: number;
-  updateNote: string;
-  externalUrl: string;
-  duplicateOf?: string;
-}
-
-function splitDelimitedLine(line: string, delimiter: ',' | '\t'): string[] {
-  if (delimiter === '\t') {
-    return line.split('\t').map((cell) => cell.trim());
+function buildFormattedFormSummary(
+  parsed: Record<string, unknown>,
+  meta: {
+    externalTicketId: string;
+    requesterName: string;
+    requesterTeam: string;
+    priority: TaskPriority;
+    submittedAtMs: number;
   }
-  const result: string[] = [];
-  let current = '';
-  let inQuotes = false;
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i];
-    if (ch === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        current += '"';
-        i += 1;
-      } else {
-        inQuotes = !inQuotes;
+): string {
+  const lines: string[] = [
+    `Source: Analytics & Data Request Form – Hoora (Microsoft Forms)`,
+    `Reference ID: ${meta.externalTicketId}`,
+    `Submitted By: ${meta.requesterName}`,
+    `Requesting Team: ${meta.requesterTeam}`,
+    `Priority: ${meta.priority}`,
+    `Submitted On: ${new Date(meta.submittedAtMs).toISOString()}`,
+  ];
+
+  const answers = parsed.answers;
+  if (Array.isArray(answers)) {
+    answers.forEach((entry, idx) => {
+      if (entry && typeof entry === 'object') {
+        const rec = entry as Record<string, unknown>;
+        const q = String(rec.question || rec.label || `Question ${idx + 1}`).trim();
+        const a = String(rec.answer || rec.value || '').trim();
+        if (q && a) lines.push(`${q}: ${a}`);
       }
-    } else if (ch === ',' && !inQuotes) {
-      result.push(current.trim());
-      current = '';
-    } else {
-      current += ch;
-    }
+    });
+  } else if (answers && typeof answers === 'object') {
+    Object.entries(answers as Record<string, unknown>).forEach(([k, v]) => {
+      const val = String(v ?? '').trim();
+      if (val) lines.push(`${k}: ${val}`);
+    });
   }
-  result.push(current.trim());
-  return result;
+
+  Object.entries(parsed).forEach(([k, v]) => {
+    if (k === 'answers' || k === 'responses' || k === 'secret' || v == null) return;
+    if (typeof v === 'object') return;
+    const val = String(v).trim();
+    if (!val) return;
+    if (!lines.some((l) => l.toLowerCase().startsWith(`${k.toLowerCase()}:`))) {
+      lines.push(`${k}: ${val}`);
+    }
+  });
+
+  return lines.join('\n').slice(0, 4000);
 }
 
-export function parseAndReconcileSheetImport(
-  rawText: string,
-  existingTasks: TaskItem[],
-  members: TeamMember[],
-  fallbackMember: TeamMember
+export function normalizeMicrosoftFormsPayload(
+  rawJsonOrObj: string | Record<string, unknown>,
+  existingTasks: TaskItem[]
 ): {
-  candidates: SheetImportCandidate[];
-  duplicates: SheetImportCandidate[];
-  warnings: string[];
+  ok: true;
+  task: NormalizedMicrosoftFormTask;
+  duplicateReason: string | null;
+} | {
+  ok: false;
+  error: string;
 } {
-  const lines = rawText
-    .split(/\r?\n/)
-    .map((l) => l.trimEnd())
-    .filter((l) => l.trim().length > 0);
-
-  if (lines.length < 2) {
-    return {
-      candidates: [],
-      duplicates: [],
-      warnings: ['Paste or upload a CSV/TSV with a header row and at least one data row.'],
-    };
-  }
-
-  const delimiter: ',' | '\t' = lines[0].includes('\t') ? '\t' : ',';
-  const headers = splitDelimitedLine(lines[0], delimiter).map((h) =>
-    h.toLowerCase().replace(/[^a-z0-9]+/g, '')
-  );
-
-  const colIndex = (aliases: string[]): number =>
-    headers.findIndex((h) => aliases.some((a) => h === a || h.includes(a)));
-
-  const idxCode = colIndex(['taskcode', 'code']);
-  const idxExtId = colIndex(['externalticketid', 'ticketid', 'externalid']);
-  const idxTitle = colIndex(['title', 'tasktitle', 'task']);
-  const idxDesc = colIndex(['description', 'details']);
-  const idxType = colIndex(['tasktype', 'type', 'category']);
-  const idxSource = colIndex(['source']);
-  const idxPriority = colIndex(['priority']);
-  const idxAssignee = colIndex(['assignee', 'resource']);
-  const idxTatLabel = colIndex(['tatlabel', 'tat']);
-  const idxDeadline = colIndex(['tatdeadline', 'deadline']);
-  const idxNote = colIndex(['updatenote', 'note']);
-  const idxUrl = colIndex(['externalurl', 'url', 'link']);
-
-  if (idxTitle === -1) {
-    return {
-      candidates: [],
-      duplicates: [],
-      warnings: ['Could not find a "Title" column in the header row.'],
-    };
-  }
-
-  const existingExtIds = new Set(
-    existingTasks
-      .map((t) => t.externalTicketId.trim().toLowerCase())
-      .filter(Boolean)
-  );
-  const existingCodes = new Set(
-    existingTasks.map((t) => t.taskCode.trim().toLowerCase()).filter(Boolean)
-  );
-  const seenInBatchExt = new Set<string>();
-  const seenInBatchCodes = new Set<string>();
-
-  const candidates: SheetImportCandidate[] = [];
-  const duplicates: SheetImportCandidate[] = [];
-  const warnings: string[] = [];
-
-  const operationalMembers = getOperationalMembers(members);
-  const safeFallback =
-    operationalMembers.find((m) => m.id === fallbackMember.id) ||
-    operationalMembers[0] ||
-    null;
-
-  for (let r = 1; r < lines.length; r += 1) {
-    const cells = splitDelimitedLine(lines[r], delimiter);
-    const title = (cells[idxTitle] || '').trim();
-    if (!title) {
-      warnings.push(`Row ${r + 1}: skipped because Title is empty.`);
-      continue;
-    }
-
-    if (!safeFallback) {
-      warnings.push(
-        `Row ${r + 1}: skipped because no operational Resource exists in the team roster.`
-      );
-      continue;
-    }
-
-    const rawCode = idxCode >= 0 ? (cells[idxCode] || '').trim() : '';
-    const rawExtId = idxExtId >= 0 ? (cells[idxExtId] || '').trim() : '';
-    const assigneeRaw = idxAssignee >= 0 ? (cells[idxAssignee] || '').trim() : '';
-    const matchedOperational = assigneeRaw
-      ? operationalMembers.find(
-          (m) => m.name.toLowerCase() === assigneeRaw.toLowerCase()
-        )
-      : undefined;
-
-    if (assigneeRaw && !matchedOperational) {
-      const nonOperationalMatch = members.find(
-        (m) => m.name.toLowerCase() === assigneeRaw.toLowerCase()
-      );
-      if (nonOperationalMatch) {
-        warnings.push(
-          `Row ${r + 1}: "${assigneeRaw}" holds a non-operational role (${nonOperationalMatch.role}) and was reassigned to ${safeFallback.name}.`
-        );
+  let parsed: Record<string, unknown>;
+  if (typeof rawJsonOrObj === 'string') {
+    try {
+      const obj = JSON.parse(rawJsonOrObj) as unknown;
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+        return { ok: false, error: 'Payload must be a JSON object.' };
       }
+      parsed = obj as Record<string, unknown>;
+    } catch {
+      return { ok: false, error: 'Invalid JSON payload format.' };
     }
-
-    const matchedMember = matchedOperational || safeFallback;
-
-    const rawDeadline = idxDeadline >= 0 ? (cells[idxDeadline] || '').trim() : '';
-    const parsedDeadline = rawDeadline ? Date.parse(rawDeadline) : NaN;
-    const tatDeadlineMs =
-      !Number.isNaN(parsedDeadline) && parsedDeadline > 0
-        ? parsedDeadline
-        : Date.now() + 4 * 3600000;
-
-    const rawSource = idxSource >= 0 ? (cells[idxSource] || '').trim().toLowerCase() : '';
-    const source: TaskSource =
-      rawSource === 'allotted'
-        ? 'allotted'
-        : rawSource === 'direct_team' || rawSource.includes('direct')
-          ? 'direct_team'
-          : 'self_initiative';
-
-    const candidate: SheetImportCandidate = {
-      rowNumber: r + 1,
-      taskCode: rawCode || `GS-${100 + r}`,
-      externalTicketId: rawExtId || rawCode || `sheet-row-${r + 1}`,
-      title: title.slice(0, 200),
-      description: idxDesc >= 0 ? (cells[idxDesc] || '').trim().slice(0, 1000) : '',
-      taskType: normalizeTaskType(idxType >= 0 ? cells[idxType] : undefined),
-      source,
-      priority: normalizePriority(idxPriority >= 0 ? cells[idxPriority] : undefined),
-      assigneeId: matchedMember.id,
-      assigneeName: matchedMember.name,
-      tatLabel:
-        (idxTatLabel >= 0 ? (cells[idxTatLabel] || '').trim() : '') || '4 Hours',
-      tatDeadlineMs,
-      updateNote: idxNote >= 0 ? (cells[idxNote] || '').trim().slice(0, 500) : '',
-      externalUrl: idxUrl >= 0 ? (cells[idxUrl] || '').trim().slice(0, 500) : '',
-    };
-
-    const extKey = candidate.externalTicketId.toLowerCase();
-    const codeKey = rawCode.toLowerCase();
-
-    if (extKey && (existingExtIds.has(extKey) || seenInBatchExt.has(extKey))) {
-      duplicates.push({
-        ...candidate,
-        duplicateOf: `Duplicate External Ticket ID (${candidate.externalTicketId})`,
-      });
-      continue;
-    }
-
-    if (codeKey && (existingCodes.has(codeKey) || seenInBatchCodes.has(codeKey))) {
-      duplicates.push({
-        ...candidate,
-        duplicateOf: `Duplicate Task Code (${candidate.taskCode})`,
-      });
-      continue;
-    }
-
-    if (extKey) seenInBatchExt.add(extKey);
-    if (codeKey) seenInBatchCodes.add(codeKey);
-    candidates.push(candidate);
+  } else {
+    parsed = rawJsonOrObj;
   }
 
-  return { candidates, duplicates, warnings };
+  const rawId = String(
+    parsed.responseId ||
+      parsed.submissionId ||
+      parsed.ticketId ||
+      parsed.id ||
+      ''
+  ).trim();
+  const title = String(
+    parsed.title ||
+      parsed.requestTitle ||
+      parsed.subject ||
+      parsed.summary ||
+      parsed['Request Title'] ||
+      parsed['Task Title'] ||
+      ''
+  ).trim();
+
+  if (!rawId) {
+    return {
+      ok: false,
+      error: 'Microsoft Forms payload must include responseId (or submissionId).',
+    };
+  }
+  if (!title) {
+    return {
+      ok: false,
+      error: 'Microsoft Forms payload must include a non-empty request title.',
+    };
+  }
+
+  const cleanSlug = rawId.replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+  const externalTicketId = (
+    cleanSlug.toUpperCase().startsWith('MSF-') ? cleanSlug : `MSF-${cleanSlug}`
+  ).slice(0, 128);
+
+  const alreadyTasked = existingTasks.some(
+    (t) =>
+      t.externalTicketId.toLowerCase() === externalTicketId.toLowerCase() ||
+      t.taskCode.toLowerCase() === externalTicketId.toLowerCase()
+  );
+
+  const submittedRaw =
+    parsed.submittedAt || parsed.submitDate || parsed.createdAt || parsed.timestamp;
+  const parsedSubmitted = submittedRaw ? Date.parse(String(submittedRaw)) : NaN;
+  const submittedAtMs =
+    !Number.isNaN(parsedSubmitted) && parsedSubmitted > 0
+      ? parsedSubmitted
+      : Date.now();
+
+  const requesterName = String(
+    parsed.requesterName ||
+      parsed.responderName ||
+      parsed.submittedBy ||
+      parsed.name ||
+      parsed.responder ||
+      parsed.responderEmail ||
+      parsed['Submitted By'] ||
+      'Microsoft Forms Respondent'
+  )
+    .trim()
+    .slice(0, 100);
+
+  const requesterTeam = String(
+    parsed.requestingTeam ||
+      parsed.requesterTeam ||
+      parsed.team ||
+      parsed.department ||
+      parsed['Requesting Team'] ||
+      'Hoora Team'
+  )
+    .trim()
+    .slice(0, 100);
+
+  const priority = normalizePriority(
+    String(parsed.priority || parsed.urgency || parsed['Priority'] || '')
+  );
+  const taskType = normalizeTaskType(
+    String(parsed.taskType || parsed.category || parsed.requestType || parsed['Request Type'] || '')
+  );
+
+  const slaHours = Number(parsed.tatHours || parsed.slaHours);
+  const parsedDeadline = parsed.deadline ? Date.parse(String(parsed.deadline)) : NaN;
+  const tatDeadlineMs =
+    !Number.isNaN(parsedDeadline) && parsedDeadline > submittedAtMs
+      ? parsedDeadline
+      : !Number.isNaN(slaHours) && slaHours > 0
+        ? submittedAtMs + slaHours * 3600000
+        : submittedAtMs + (priority === 'high' ? 4 : 24) * 3600000;
+  const tatLabel =
+    !Number.isNaN(slaHours) && slaHours > 0
+      ? slaHours >= 24
+        ? `${Math.round(slaHours / 24)} Day(s)`
+        : `${slaHours} Hours`
+      : priority === 'high'
+        ? '4 Hours'
+        : '1 Day';
+
+  const description = String(
+    parsed.description ||
+      parsed.details ||
+      parsed.requestDetails ||
+      parsed['Description'] ||
+      ''
+  )
+    .trim()
+    .slice(0, 1000);
+
+  const externalUrl = sanitizeSafeHttpUrl(
+    parsed.responseUrl || parsed.formUrl || parsed.url,
+    MS_FORMS_OFFICIAL_URL
+  );
+
+  return {
+    ok: true,
+    task: {
+      externalTicketId,
+      externalSource: 'microsoft_forms',
+      title: title.slice(0, 200),
+      description,
+      requesterName: requesterName || 'Microsoft Forms Respondent',
+      requesterTeam: requesterTeam || 'Hoora Team',
+      priority,
+      taskType,
+      tatLabel: tatLabel.slice(0, 60),
+      tatDeadlineMs,
+      submittedAtMs,
+      externalUrl,
+      submittedResponseSummary: buildFormattedFormSummary(parsed, {
+        externalTicketId,
+        requesterName: requesterName || 'Microsoft Forms Respondent',
+        requesterTeam: requesterTeam || 'Hoora Team',
+        priority,
+        submittedAtMs,
+      }),
+    },
+    duplicateReason: alreadyTasked
+      ? `Already exists in All Tasks (${externalTicketId}).`
+      : null,
+  };
 }
 
 export function getSuggestedNextStatusOptions(current: TaskStatus): TaskStatus[] {

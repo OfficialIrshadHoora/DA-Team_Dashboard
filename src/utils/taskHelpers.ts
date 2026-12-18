@@ -1,4 +1,5 @@
 import {
+  ExternalSource,
   InvitationStatus,
   PerformanceRow,
   SelectableTeamRole,
@@ -237,6 +238,25 @@ export const TASK_SOURCE_META: Record<
   },
 };
 
+export const EXTERNAL_SOURCE_META: Record<
+  ExternalSource,
+  { label: string; shortLabel: string }
+> = {
+  none: { label: 'Manual Entry', shortLabel: '' },
+  microsoft_forms: {
+    label: 'Analytics & Data Request Form – Hoora (Microsoft Forms)',
+    shortLabel: 'Microsoft Forms',
+  },
+  hoora_launchpad: {
+    label: 'Hoora Launchpad Queue',
+    shortLabel: 'Hoora Launchpad',
+  },
+  google_sheets: {
+    label: 'Imported Record',
+    shortLabel: 'Imported',
+  },
+};
+
 export function normalizeTaskPriority(raw?: unknown): TaskPriority {
   const val = String(raw || '').trim().toLowerCase();
   if (val === 'high' || val === 'urgent' || val === 'critical' || val === 'blocker' || val === 'p0' || val === 'p1') {
@@ -348,6 +368,14 @@ export function isOfficialTask(task: TaskItem): boolean {
     task.status !== 'rejected' &&
     task.status !== 'cancelled' &&
     task.assigneeId.trim().length > 0
+  );
+}
+
+export function isUnassignedIncomingTask(task: TaskItem): boolean {
+  return (
+    task.status === 'pending' &&
+    task.assigneeId.trim() === '' &&
+    task.intendedAssigneeId.trim() === ''
   );
 }
 

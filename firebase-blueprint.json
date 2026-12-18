@@ -124,9 +124,12 @@
         "delayReason": { "type": "string", "maxLength": 200 },
         "improvementNote": { "type": "string", "maxLength": 500 },
         "completedAtMs": { "type": "number" },
-        "externalSource": { "type": "string", "enum": ["none", "google_sheets", "hoora_launchpad"] },
+        "externalSource": { "type": "string", "enum": ["none", "microsoft_forms", "hoora_launchpad", "google_sheets"] },
         "externalTicketId": { "type": "string", "maxLength": 128 },
         "externalUrl": { "type": "string", "maxLength": 500 },
+        "requesterName": { "type": "string", "maxLength": 100 },
+        "requesterTeam": { "type": "string", "maxLength": 100 },
+        "submittedResponseSummary": { "type": "string", "maxLength": 4000 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -232,7 +235,7 @@
       "properties": {
         "workspaceId": { "type": "string" },
         "externalTicketId": { "type": "string" },
-        "sourceSystem": { "type": "string", "enum": ["hoora_launchpad", "google_sheets"] },
+        "sourceSystem": { "type": "string", "enum": ["hoora_launchpad", "microsoft_forms", "google_sheets"] },
         "title": { "type": "string" },
         "description": { "type": "string" },
         "requesterName": { "type": "string" },
@@ -281,8 +284,8 @@
       "type": "object",
       "properties": {
         "workspaceId": { "type": "string" },
-        "sourceSystem": { "type": "string", "enum": ["hoora_launchpad", "google_sheets"] },
-        "direction": { "type": "string", "enum": ["inbound_webhook", "sheet_import", "sheet_export"] },
+        "sourceSystem": { "type": "string", "enum": ["hoora_launchpad", "microsoft_forms", "google_sheets"] },
+        "direction": { "type": "string", "enum": ["inbound_webhook", "forms_sync", "sheet_import", "sheet_export"] },
         "status": { "type": "string", "enum": ["success", "partial", "failed"] },
         "processedCount": { "type": "number" },
         "duplicateCount": { "type": "number" },

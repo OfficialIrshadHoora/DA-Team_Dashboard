@@ -2,22 +2,22 @@ import React, { useMemo, useState } from 'react';
 import {
   Activity,
   AlertCircle,
+  AlertTriangle,
+  Check,
   CheckCircle2,
+  ClipboardList,
   Code2,
-  Download,
+  Copy,
   ExternalLink,
-  FileSpreadsheet,
   Inbox,
   Plus,
   RotateCcw,
-  Upload,
   X,
 } from 'lucide-react';
 import {
-  exportTasksToGoogleSheetsCsv,
+  MS_FORMS_EMBED_URL,
+  MS_FORMS_OFFICIAL_URL,
   normalizeLaunchpadWebhookPayload,
-  parseAndReconcileSheetImport,
-  SheetImportCandidate,
 } from '../services/integrationService';
 import {
   IncomingAnalyticsRequest,
@@ -29,9 +29,19 @@ import {
 } from '../types';
 import {
   formatTimestamp,
+  isUnassignedIncomingTask,
   TASK_PRIORITY_META,
   TASK_TYPE_META,
 } from '../utils/taskHelpers';
+
+export interface IntegrationStatusSummary {
+  msFormsWebhookConfigured: boolean;
+  launchpadWebhookConfigured: boolean;
+  pendingCount: number;
+  lastWebhookAtMs: number;
+  lastWebhookStatus: 'idle' | 'success' | 'duplicate' | 'failed';
+  lastWebhookError: string;
+}
 
 interface IncomingRequestsProps {
   requests: IncomingAnalyticsRequest[];
@@ -41,9 +51,10 @@ interface IncomingRequestsProps {
   currentMember: TeamMember;
   isAdmin: boolean;
   readOnly?: boolean;
+  integrationStatus: IntegrationStatusSummary;
   onCreateIncomingRequest: (payload: {
     externalTicketId: string;
-    sourceSystem: 'hoora_launchpad' | 'google_sheets';
+    sourceSystem: 'hoora_launchpad';
     title: string;
     description: string;
     requesterName: string;
@@ -53,11 +64,11 @@ interface IncomingRequestsProps {
     suggestedTaskType: TaskType;
     suggestedTatLabel: string;
   }) => Promise<{ id: string; deduplicated: boolean }>;
+  onCreateTaskFromMicrosoftForm: (
+    rawJson: string
+  ) => Promise<{ ok: true; externalTicketId: string; deduplicated: boolean } | { ok: false; error: string }>;
   onConvertRequestToTask: (request: IncomingAnalyticsRequest) => void;
   onDismissRequest: (requestId: string) => Promise<void>;
-  onImportSheetCandidates: (
-    candidates: SheetImportCandidate[]
-  ) => Promise<{ createdCount: number; approvalCount: number }>;
   onRecordSyncLog: (input: {
     sourceSystem: IntegrationSyncLog['sourceSystem'];
     direction: IntegrationSyncLog['direction'];
@@ -87,34 +98,75 @@ const SAMPLE_WEBHOOK_JSON = JSON.stringify(
   2
 );
 
+const SAMPLE_MS_FORMS_JSON = JSON.stringify(
+  {
+    responseId: '1042',
+    title: 'Weekly city conversion & repeat cohort breakdown',
+    description:
+      'Need city-wise booking conversion funnel and repeat user split for the past 4 weeks ahead of Monday review.',
+    requesterName: 'Growth Ops',
+    requestingTeam: 'Growth & Marketing',
+    priority: 'high',
+    taskType: 'Ad-hoc Tasks',
+    slaHours: 4,
+    submittedAt: new Date().toISOString(),
+    answers: [
+      { question: 'Request Title', answer: 'Weekly city conversion & repeat cohort breakdown' },
+      { question: 'Requesting Team', answer: 'Growth & Marketing' },
+      { question: 'Priority', answer: 'High' },
+      { question: 'Target Metric / KPI', answer: 'D7 retention & booking conversion %' },
+    ],
+  },
+  null,
+  2
+);
+
+function getSafeExternalUrl(raw?: string): string | null {
+  const val = (raw || '').trim();
+  if (!val) return null;
+  try {
+    const parsed = new URL(val);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+  } catch {
+    // Ignore invalid URL
+  }
+  return null;
+}
+
 export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
   requests,
   syncLogs,
   tasks,
-  members,
-  currentMember,
   isAdmin,
   readOnly = false,
+  integrationStatus,
   onCreateIncomingRequest,
+  onCreateTaskFromMicrosoftForm,
   onConvertRequestToTask,
   onDismissRequest,
-  onImportSheetCandidates,
   onRecordSyncLog,
   onRetrySyncLog,
 }) => {
-  const [subTab, setSubTab] = useState<'launchpad' | 'sheets'>('launchpad');
+  const [subTab, setSubTab] = useState<'launchpad' | 'microsoft_forms'>(
+    'microsoft_forms'
+  );
   const [statusFilter, setStatusFilter] = useState<'new' | 'all'>('new');
 
-  // Webhook contract / manual payload tester modal
+  // Launchpad webhook contract / manual payload tester modal
   const [webhookModalOpen, setWebhookModalOpen] = useState(false);
   const [webhookJson, setWebhookJson] = useState(SAMPLE_WEBHOOK_JSON);
   const [webhookError, setWebhookError] = useState<string | null>(null);
   const [ingestingWebhook, setIngestingWebhook] = useState(false);
 
-  // Google Sheets CSV/TSV import state
-  const [sheetRawInput, setSheetRawInput] = useState('');
-  const [importingRows, setImportingRows] = useState(false);
-  const [importFeedback, setImportFeedback] = useState<string | null>(null);
+  // Microsoft Forms test payload modal
+  const [msFormsModalOpen, setMsFormsModalOpen] = useState(false);
+  const [msFormsJson, setMsFormsJson] = useState(SAMPLE_MS_FORMS_JSON);
+  const [msFormsError, setMsFormsError] = useState<string | null>(null);
+  const [ingestingMsForm, setIngestingMsForm] = useState(false);
+
+  const [copiedEndpoint, setCopiedEndpoint] = useState(false);
   const [retryingLogId, setRetryingLogId] = useState<string | null>(null);
 
   const visibleRequests = useMemo(() => {
@@ -123,53 +175,61 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
     );
   }, [requests, statusFilter]);
 
-  const parsedSheetPreview = useMemo(() => {
-    if (!sheetRawInput.trim()) return null;
-    return parseAndReconcileSheetImport(
-      sheetRawInput,
-      tasks,
-      members,
-      currentMember
-    );
-  }, [sheetRawInput, tasks, members, currentMember]);
+  const launchpadNewCount = useMemo(
+    () => requests.filter((r) => r.status === 'new').length,
+    [requests]
+  );
 
-  const handleDownloadSheetsCsv = async () => {
+  const msFormsTasks = useMemo(
+    () => tasks.filter((t) => t.externalSource === 'microsoft_forms'),
+    [tasks]
+  );
+
+  const msFormsPendingAssignmentCount = useMemo(
+    () => msFormsTasks.filter((t) => isUnassignedIncomingTask(t)).length,
+    [msFormsTasks]
+  );
+
+  const msFormsSyncedCount = msFormsTasks.length;
+
+  const latestMsFormsLog = useMemo(
+    () => syncLogs.find((l) => l.sourceSystem === 'microsoft_forms') || null,
+    [syncLogs]
+  );
+
+  const msFormsLastSyncTimestamp = useMemo(() => {
+    const logTime = latestMsFormsLog?.createdAtMs || 0;
+    const webhookTime = integrationStatus.lastWebhookAtMs || 0;
+    const latest = Math.max(logTime, webhookTime);
+    return latest > 0 ? formatTimestamp(latest) : 'Awaiting first submission';
+  }, [latestMsFormsLog, integrationStatus.lastWebhookAtMs]);
+
+  const msFormsLastSyncLabel = useMemo(() => {
+    if (latestMsFormsLog) {
+      if (latestMsFormsLog.status === 'success') return 'Synced';
+      if (latestMsFormsLog.status === 'partial') return 'Deduplicated';
+      return 'Attention needed';
+    }
+    if (integrationStatus.lastWebhookStatus === 'success') return 'Synced';
+    if (integrationStatus.lastWebhookStatus === 'duplicate') return 'Deduplicated';
+    if (integrationStatus.lastWebhookStatus === 'failed') return 'Failed';
+    return integrationStatus.msFormsWebhookConfigured
+      ? 'Connected · Ready'
+      : 'Webhook Secret Required';
+  }, [latestMsFormsLog, integrationStatus]);
+
+  const webhookEndpointUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/api/webhooks/microsoft-forms`
+      : '/api/webhooks/microsoft-forms';
+
+  const handleCopyEndpoint = async () => {
     try {
-      const csv = exportTasksToGoogleSheetsCsv(tasks);
-      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `hoora-tasks-sheets-sync-${new Date()
-        .toISOString()
-        .slice(0, 10)}.csv`;
-      a.click();
-      URL.revokeObjectURL(url);
-
-      if (!readOnly) {
-        await onRecordSyncLog({
-          sourceSystem: 'google_sheets',
-          direction: 'sheet_export',
-          status: 'success',
-          processedCount: tasks.length,
-          duplicateCount: 0,
-          errorMessage: '',
-          payloadSnapshot: '',
-        });
-      }
-    } catch (err) {
-      if (!readOnly) {
-        await onRecordSyncLog({
-          sourceSystem: 'google_sheets',
-          direction: 'sheet_export',
-          status: 'failed',
-          processedCount: 0,
-          duplicateCount: 0,
-          errorMessage:
-            err instanceof Error ? err.message : 'Google Sheets export failed.',
-          payloadSnapshot: '',
-        });
-      }
+      await navigator.clipboard.writeText(webhookEndpointUrl);
+      setCopiedEndpoint(true);
+      window.setTimeout(() => setCopiedEndpoint(false), 2000);
+    } catch {
+      // Clipboard fallback ignored
     }
   };
 
@@ -242,15 +302,32 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
     }
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      setSheetRawInput(String(reader.result || ''));
-      setImportFeedback(null);
-    };
-    reader.readAsText(file);
+  const handleIngestMsFormsTest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsFormsError(null);
+    setIngestingMsForm(true);
+    try {
+      const res = await onCreateTaskFromMicrosoftForm(msFormsJson);
+      if (!res.ok) {
+        setMsFormsError('error' in res ? res.error : 'Invalid form payload.');
+        return;
+      }
+      if (res.deduplicated) {
+        setMsFormsError(
+          `Submission ${res.externalTicketId} already exists in All Tasks (deduplicated).`
+        );
+        return;
+      }
+      setMsFormsModalOpen(false);
+    } catch (err) {
+      setMsFormsError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to synchronize form submission.'
+      );
+    } finally {
+      setIngestingMsForm(false);
+    }
   };
 
   return (
@@ -261,7 +338,7 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
             Incoming Analytics Requests &amp; Integration Hub
           </h2>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Integration-ready queue for Hoora Launchpad tickets, deduplicated Google Sheets CSV/TSV sync, and sync retry logs.
+            Automated request intake via Microsoft Forms and Hoora Launchpad webhooks feeding directly into All Tasks.
           </p>
         </div>
 
@@ -277,18 +354,23 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
           >
             <Inbox className="w-3.5 h-3.5" />
             <span>Hoora Launchpad Queue</span>
+            {launchpadNewCount > 0 && (
+              <span className="ml-0.5 px-1.5 py-0.2 text-[10px] font-semibold bg-yellow-400 text-slate-950 rounded-full tabular-nums">
+                {launchpadNewCount}
+              </span>
+            )}
           </button>
           <button
             type="button"
-            onClick={() => setSubTab('sheets')}
+            onClick={() => setSubTab('microsoft_forms')}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-              subTab === 'sheets'
+              subTab === 'microsoft_forms'
                 ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs font-semibold'
                 : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            <FileSpreadsheet className="w-3.5 h-3.5" />
-            <span>Google Sheets Import / Export</span>
+            <ClipboardList className="w-3.5 h-3.5" />
+            <span>Microsoft Forms</span>
           </button>
         </div>
       </div>
@@ -353,6 +435,7 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
                 {visibleRequests.map((req) => {
                   const priorityMeta = TASK_PRIORITY_META[req.priority];
+                  const safeTicketUrl = getSafeExternalUrl(req.ticketUrl);
                   return (
                     <div
                       key={req.id}
@@ -390,11 +473,11 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
                           <span>SLA: {req.suggestedTatLabel}</span>
                           <span>·</span>
                           <span className="tabular-nums">{formatTimestamp(req.createdAtMs)}</span>
-                          {req.ticketUrl && (
+                          {safeTicketUrl && (
                             <>
                               <span>·</span>
                               <a
-                                href={req.ticketUrl}
+                                href={safeTicketUrl}
                                 target="_blank"
                                 rel="noreferrer"
                                 className="inline-flex items-center gap-1 text-slate-700 dark:text-yellow-400 hover:underline"
@@ -437,177 +520,225 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
         </div>
       )}
 
-      {subTab === 'sheets' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4 shadow-xs">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                1. Export Standardized Google Sheets CSV
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Includes unique Task Code and External Ticket ID columns so re-importing from Google Sheets never creates duplicates.
+      {subTab === 'microsoft_forms' && (
+        <div className="space-y-5">
+          <div className="bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1 max-w-2xl">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide rounded bg-yellow-400 text-slate-950">
+                  Primary Channel
+                </span>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Analytics &amp; Data Request Form – Hoora
+                </h3>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                Official intake channel for Analytics &amp; Data requests. Synchronized submissions automatically create unassigned tasks in <strong>All Tasks</strong> for Admin assignment or team self-assignment.
               </p>
+              <div className="text-xs text-slate-500 dark:text-slate-400 break-all">
+                Form URL:{' '}
+                <a
+                  href={MS_FORMS_OFFICIAL_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-medium text-slate-800 dark:text-yellow-300 hover:underline"
+                >
+                  {MS_FORMS_OFFICIAL_URL}
+                </a>
+              </div>
             </div>
-            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 space-y-1">
-              <div className="font-medium text-slate-800 dark:text-slate-200 tabular-nums">
-                {tasks.length} workspace task records ready for export
-              </div>
-              <div>
-                Columns: Task Code, Title, Description, Type, Source, Priority, Status, Approval Status, Assignee, TAT Deadline, Notes &amp; External IDs.
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleDownloadSheetsCsv()}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-slate-950 bg-yellow-400 hover:bg-yellow-300 rounded-md transition-colors cursor-pointer"
-            >
-              <Download className="w-4 h-4" />
-              <span>Export CSV for Google Sheets</span>
-            </button>
-          </div>
 
-          {!readOnly ? (
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4 shadow-xs">
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    2. Import &amp; Deduplicate from Google Sheets
-                  </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                    Upload a CSV or paste rows copied from Google Sheets. Existing External Ticket IDs and Task Codes are automatically skipped.
-                  </p>
-                </div>
-                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 rounded-md hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer shrink-0">
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>Upload CSV</span>
-                  <input
-                    type="file"
-                    accept=".csv,.tsv,.txt"
-                    onChange={handleFileUpload}
-                    className="hidden"
-                  />
-                </label>
-              </div>
-
-              <textarea
-                rows={5}
-                value={sheetRawInput}
-                onChange={(e) => {
-                  setSheetRawInput(e.target.value);
-                  setImportFeedback(null);
-                }}
-                placeholder={
-                  'Task Code,Title,Task Type,Priority,Assignee,TAT Label,External Ticket ID\nHR-205,Weekly cohort reconciliation,daily,high,Analytics Resource,4 Hours,GS-205'
-                }
-                className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:border-yellow-500 focus:outline-none"
-              />
-
-              {parsedSheetPreview && (
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs space-y-1.5">
-                  <div className="flex items-center justify-between font-medium text-slate-800 dark:text-slate-200 tabular-nums">
-                    <span>Ready to import: {parsedSheetPreview.candidates.length} new row(s)</span>
-                    <span className="text-slate-500 dark:text-slate-400">
-                      Duplicates skipped: {parsedSheetPreview.duplicates.length}
-                    </span>
-                  </div>
-                  {parsedSheetPreview.warnings.map((w, i) => (
-                    <div key={i} className="text-amber-700 dark:text-amber-400">
-                      {w}
-                    </div>
-                  ))}
-                  {!isAdmin && parsedSheetPreview.candidates.length > 0 && (
-                    <div className="text-slate-500 dark:text-slate-400">
-                      Any imported row targeting another team member will be placed in Pending Approval for Admin review.
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {importFeedback && (
-                <div className="p-2.5 rounded-md bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  <span>{importFeedback}</span>
-                </div>
-              )}
-
-              <div className="flex items-center justify-end gap-2">
-                {sheetRawInput && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSheetRawInput('');
-                      setImportFeedback(null);
-                    }}
-                    className="px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
-                  >
-                    Clear
-                  </button>
-                )}
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <a
+                href={MS_FORMS_OFFICIAL_URL}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Open Form</span>
+              </a>
+              {!readOnly && (
                 <button
                   type="button"
-                  disabled={
-                    importingRows ||
-                    !parsedSheetPreview ||
-                    parsedSheetPreview.candidates.length === 0
-                  }
-                  onClick={async () => {
-                    if (!parsedSheetPreview) return;
-                    setImportingRows(true);
-                    const snapshot = sheetRawInput;
-                    try {
-                      const res = await onImportSheetCandidates(
-                        parsedSheetPreview.candidates
-                      );
-                      await onRecordSyncLog({
-                        sourceSystem: 'google_sheets',
-                        direction: 'sheet_import',
-                        status:
-                          parsedSheetPreview.warnings.length > 0
-                            ? 'partial'
-                            : 'success',
-                        processedCount: res.createdCount,
-                        duplicateCount: parsedSheetPreview.duplicates.length,
-                        errorMessage: parsedSheetPreview.warnings.join(' | '),
-                        payloadSnapshot: snapshot,
-                      });
-                      setImportFeedback(
-                        `Imported ${res.createdCount} record(s) cleanly (${res.approvalCount} routed to Pending Approval). Skipped ${parsedSheetPreview.duplicates.length} duplicate(s).`
-                      );
-                      setSheetRawInput('');
-                    } catch (err) {
-                      const errMsg =
-                        err instanceof Error
-                          ? err.message
-                          : 'Google Sheets import failed.';
-                      await onRecordSyncLog({
-                        sourceSystem: 'google_sheets',
-                        direction: 'sheet_import',
-                        status: 'failed',
-                        processedCount: 0,
-                        duplicateCount: parsedSheetPreview.duplicates.length,
-                        errorMessage: errMsg,
-                        payloadSnapshot: snapshot,
-                      });
-                    } finally {
-                      setImportingRows(false);
-                    }
+                  onClick={() => {
+                    setMsFormsError(null);
+                    setMsFormsModalOpen(true);
                   }}
-                  className="px-4 py-2 text-xs font-semibold text-slate-950 bg-yellow-400 hover:bg-yellow-300 rounded-md transition-colors disabled:opacity-50 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-slate-950 bg-yellow-400 hover:bg-yellow-300 rounded-md transition-colors cursor-pointer"
                 >
-                  {importingRows ? 'Importing...' : 'Import Non-Duplicate Rows'}
+                  <Code2 className="w-3.5 h-3.5" />
+                  <span>Test Form Payload</span>
                 </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-xs">
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Total Requests Received
+              </div>
+              <div className="mt-1 text-2xl font-display font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                {msFormsTasks.length}
               </div>
             </div>
-          ) : (
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-2 shadow-xs">
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                2. Import &amp; Deduplicate from Google Sheets
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Your account has read-only access across the dashboard. You can export the workspace CSV at any time; importing or modifying records is restricted.
-              </p>
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-xs">
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Pending Assignment
+              </div>
+              <div className="mt-1 text-2xl font-display font-semibold text-amber-700 dark:text-amber-400 tabular-nums">
+                {msFormsPendingAssignmentCount}
+              </div>
             </div>
-          )}
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-xs">
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Successfully Synchronized
+              </div>
+              <div className="mt-1 text-2xl font-display font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums">
+                {msFormsSyncedCount}
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-xs">
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Last Sync Status
+              </div>
+              <div className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                {msFormsLastSyncLabel}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                {msFormsLastSyncTimestamp}
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 xl:grid-cols-3 gap-5 items-start">
+            <div className="xl:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden shadow-xs">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/90 flex items-center justify-between gap-3">
+                <div>
+                  <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Embedded Microsoft Form
+                  </h4>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Submit directly below or share the form link with requesting teams.
+                  </p>
+                </div>
+                <a
+                  href={MS_FORMS_OFFICIAL_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 dark:text-yellow-300 hover:underline shrink-0"
+                >
+                  <span>Open in New Tab</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
+              <div className="p-3 bg-slate-50 dark:bg-slate-950 space-y-2.5">
+                <iframe
+                  src={MS_FORMS_EMBED_URL}
+                  title="Analytics & Data Request Form – Hoora"
+                  className="w-full h-[480px] border-0 rounded-lg bg-white"
+                  allowFullScreen
+                />
+                <div className="px-3 py-2 rounded-lg bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 text-[11px] text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    If the embedded form asks to sign in or stays blank, Microsoft Forms is set to{' '}
+                    <strong>Only people in my organization can respond</strong> (Microsoft blocks org login inside iframes). Change form settings to{' '}
+                    <strong>Anyone can respond</strong> for inline embed, or use <strong>Open Form</strong> in a new tab.
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4 shadow-xs">
+              <div>
+                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Automatic Response Sync (Power Automate)
+                </h4>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Connect Microsoft Forms via Power Automate (&ldquo;When a new response is submitted&rdquo; &rarr; &ldquo;Get response details&rdquo; &rarr; HTTP POST) to push every submission straight into <strong>All Tasks</strong>.
+                </p>
+              </div>
+
+              {!integrationStatus.msFormsWebhookConfigured ? (
+                <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/80 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-semibold">Webhook Secret Not Configured</div>
+                    <div className="mt-0.5">
+                      Set <code className="font-mono">MS_FORMS_WEBHOOK_SECRET</code> in your server environment secrets so Power Automate POST requests are authenticated.
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>
+                    Webhook endpoint active &amp; secret-protected
+                    {integrationStatus.pendingCount > 0
+                      ? ` (${integrationStatus.pendingCount} queued)`
+                      : ''}
+                    .
+                  </span>
+                </div>
+              )}
+
+              <div className="space-y-2 text-xs">
+                <div className="font-medium text-slate-700 dark:text-slate-300">
+                  Webhook Endpoint (POST)
+                </div>
+                <div className="flex items-center gap-2">
+                  <code className="flex-1 px-2.5 py-1.5 rounded bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[11px] text-slate-800 dark:text-slate-200 truncate">
+                    {webhookEndpointUrl}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyEndpoint()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                    title="Copy webhook URL"
+                  >
+                    {copiedEndpoint ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    <span>{copiedEndpoint ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5 text-xs text-slate-600 dark:text-slate-400">
+                <div>
+                  <span className="font-medium text-slate-800 dark:text-slate-200">
+                    Required Header:
+                  </span>{' '}
+                  <code className="font-mono text-[11px]">x-webhook-secret</code>
+                </div>
+                <div className="font-medium text-slate-800 dark:text-slate-200 pt-1">
+                  Recommended JSON Body Fields:
+                </div>
+                <pre className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[11px] text-slate-700 dark:text-slate-300 overflow-x-auto">
+{`{
+  "responseId": "Response Id",
+  "title": "Request Title",
+  "description": "Details",
+  "requesterName": "Responder Name",
+  "requestingTeam": "Team",
+  "priority": "high | medium | low",
+  "taskType": "Ad-hoc | Recurring | Project",
+  "submittedAt": "Submission Time",
+  "answers": [{ "question": "...", "answer": "..." }]
+}`}
+                </pre>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Captured requests appear in <strong>All Tasks</strong> as unassigned so Admin can assign them or DA resources can click <strong>Self-Assign</strong>. Duplicate <code className="font-mono">responseId</code> values are automatically ignored.
+                </p>
+              </div>
+            </div>
+          </div>
         </div>
       )}
 
@@ -626,7 +757,7 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
 
         {syncLogs.length === 0 ? (
           <div className="px-6 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
-            No integration sync events recorded yet. Launchpad webhook tests and Google Sheets imports/exports appear here with retry support.
+            No integration sync events recorded yet. Microsoft Forms submissions and Hoora Launchpad webhook events appear here with retry support.
           </div>
         ) : (
           <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-80 overflow-y-auto">
@@ -638,9 +769,18 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
                     ? 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900'
                     : 'text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border-red-200 dark:border-red-900';
 
+              const sourceLabel =
+                log.sourceSystem === 'microsoft_forms'
+                  ? 'Microsoft Forms'
+                  : log.sourceSystem === 'hoora_launchpad'
+                    ? 'Hoora Launchpad'
+                    : 'External Sync';
+
               const canRetry =
                 !readOnly &&
                 log.status !== 'success' &&
+                (log.sourceSystem === 'microsoft_forms' ||
+                  log.sourceSystem === 'hoora_launchpad') &&
                 Boolean(log.payloadSnapshot.trim());
 
               return (
@@ -656,9 +796,7 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
                         {log.status}
                       </span>
                       <span className="font-semibold text-slate-900 dark:text-slate-100">
-                        {log.sourceSystem === 'hoora_launchpad'
-                          ? 'Hoora Launchpad'
-                          : 'Google Sheets'}
+                        {sourceLabel}
                       </span>
                       <span className="text-slate-400">·</span>
                       <span className="text-slate-600 dark:text-slate-300">
@@ -762,6 +900,70 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
                   {ingestingWebhook
                     ? 'Validating & Adding...'
                     : 'Validate & Queue Request'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {msFormsModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-[1px]">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-lg overflow-hidden shadow-xl">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div>
+                <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Test Microsoft Forms Submission Sync
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Validate a Microsoft Forms JSON payload and create an unassigned task in All Tasks.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMsFormsModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded cursor-pointer"
+                aria-label="Close modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleIngestMsFormsTest} className="p-5 space-y-4 text-sm">
+              {msFormsError && (
+                <div className="p-2.5 rounded-md bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+                  {msFormsError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Microsoft Forms Submission JSON
+                </label>
+                <textarea
+                  rows={12}
+                  value={msFormsJson}
+                  onChange={(e) => setMsFormsJson(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:border-yellow-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setMsFormsModalOpen(false)}
+                  className="px-4 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={ingestingMsForm}
+                  className="px-4 py-2 text-xs font-semibold text-slate-950 bg-yellow-400 hover:bg-yellow-300 rounded-md transition-colors disabled:opacity-60 cursor-pointer"
+                >
+                  {ingestingMsForm
+                    ? 'Syncing to All Tasks...'
+                    : 'Sync Request to All Tasks'}
                 </button>
               </div>
             </form>

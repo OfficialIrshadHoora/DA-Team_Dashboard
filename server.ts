@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express, { Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -9,6 +10,8 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const WEBHOOK_QUEUE_PATH = path.resolve(__dirname, '.webhook-queue.json');
+const MS_FORMS_OFFICIAL_URL = 'https://forms.cloud.microsoft/r/0qZeAgMqej';
 
 interface FirebaseConfigShape {
   apiKey?: string;
@@ -28,6 +31,9 @@ function loadFirebaseConfig(): FirebaseConfigShape {
 
 const FIREBASE_CONFIG = loadFirebaseConfig();
 const FIREBASE_WEB_API_KEY = FIREBASE_CONFIG.apiKey?.trim() || '';
+const FIREBASE_PROJECT_ID = FIREBASE_CONFIG.projectId?.trim() || '';
+const FIRESTORE_DATABASE_ID =
+  FIREBASE_CONFIG.firestoreDatabaseId?.trim() || '(default)';
 
 function getAdminEmailAllowlist(): Set<string> {
   const configured = (process.env.ADMIN_EMAILS || '')
@@ -86,6 +92,477 @@ async function verifyFirebaseBearerToken(
   }
 }
 
+async function verifyAdminCaller(
+  req: Request
+): Promise<VerifiedFirebaseUser | null> {
+  const user = await verifyFirebaseBearerToken(req);
+  if (!user) return null;
+  if (getAdminEmailAllowlist().has(user.email)) return user;
+  if (!FIREBASE_PROJECT_ID) return null;
+
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FIREBASE_PROJECT_ID
+    )}/databases/${encodeURIComponent(
+      FIRESTORE_DATABASE_ID
+    )}/documents/userLinks/${encodeURIComponent(user.uid)}`;
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${user.idToken}` },
+    });
+    if (!resp.ok) return null;
+    const docData = (await resp.json()) as {
+      fields?: { role?: { stringValue?: string } };
+    };
+    if (docData.fields?.role?.stringValue === 'admin') {
+      return user;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function verifyWebhookSecret(req: Request, expectedSecret: string): boolean {
+  if (!expectedSecret) return false;
+  const headerSecret = String(req.headers['x-webhook-secret'] || '').trim();
+  const authHeader = String(req.headers.authorization || '').trim();
+  const bearerSecret = authHeader.startsWith('Bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  const provided = headerSecret || bearerSecret;
+  if (!provided) return false;
+
+  const expectedDigest = crypto.createHash('sha256').update(expectedSecret).digest();
+  const providedDigest = crypto.createHash('sha256').update(provided).digest();
+  return crypto.timingSafeEqual(expectedDigest, providedDigest);
+}
+
+function sanitizeHttpUrl(raw: unknown, fallback = ''): string {
+  const str = String(raw || '').trim();
+  if (!str) return fallback;
+  try {
+    const parsed = new URL(str);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString().slice(0, 500);
+    }
+  } catch {
+    // Ignore malformed URLs
+  }
+  return fallback;
+}
+
+function normalizePriorityValue(raw: unknown): 'low' | 'medium' | 'high' {
+  const val = String(raw || '').trim().toLowerCase();
+  if (
+    val === 'high' ||
+    val === 'urgent' ||
+    val === 'critical' ||
+    val === 'blocker' ||
+    val === 'p0' ||
+    val === 'p1'
+  ) {
+    return 'high';
+  }
+  if (val === 'low' || val === 'p3') return 'low';
+  return 'medium';
+}
+
+function normalizeTaskTypeValue(raw: unknown): 'daily' | 'regular' | 'bigger' {
+  const val = String(raw || '').trim().toLowerCase();
+  if (
+    val === 'daily' ||
+    val.includes('recurr') ||
+    val.includes('mis') ||
+    val.includes('schedul')
+  ) {
+    return 'daily';
+  }
+  if (
+    val === 'bigger' ||
+    val.includes('project') ||
+    val.includes('epic') ||
+    val.includes('dashboard')
+  ) {
+    return 'bigger';
+  }
+  return 'regular';
+}
+
+export interface QueuedWebhookSubmission {
+  sourceSystem: 'microsoft_forms' | 'hoora_launchpad';
+  externalTicketId: string;
+  title: string;
+  description: string;
+  requesterName: string;
+  requesterTeam: string;
+  priority: 'low' | 'medium' | 'high';
+  taskType: 'daily' | 'regular' | 'bigger';
+  tatLabel: string;
+  tatDeadlineMs: number;
+  submittedAtMs: number;
+  externalUrl: string;
+  submittedResponseSummary: string;
+  rawPayloadSnapshot: string;
+  receivedAtMs: number;
+}
+
+interface WebhookQueueState {
+  pending: QueuedWebhookSubmission[];
+  recentProcessedIds: string[];
+  lastWebhookAtMs: number;
+  lastWebhookStatus: 'idle' | 'success' | 'duplicate' | 'failed';
+  lastWebhookError: string;
+}
+
+function loadWebhookQueueState(): WebhookQueueState {
+  try {
+    if (fs.existsSync(WEBHOOK_QUEUE_PATH)) {
+      const parsed = JSON.parse(
+        fs.readFileSync(WEBHOOK_QUEUE_PATH, 'utf8')
+      ) as Partial<WebhookQueueState>;
+      return {
+        pending: Array.isArray(parsed.pending) ? parsed.pending.slice(-200) : [],
+        recentProcessedIds: Array.isArray(parsed.recentProcessedIds)
+          ? parsed.recentProcessedIds.slice(-500)
+          : [],
+        lastWebhookAtMs: Number(parsed.lastWebhookAtMs || 0),
+        lastWebhookStatus:
+          (parsed.lastWebhookStatus as WebhookQueueState['lastWebhookStatus']) ||
+          'idle',
+        lastWebhookError: String(parsed.lastWebhookError || ''),
+      };
+    }
+  } catch {
+    // Fall back to clean state
+  }
+  return {
+    pending: [],
+    recentProcessedIds: [],
+    lastWebhookAtMs: 0,
+    lastWebhookStatus: 'idle',
+    lastWebhookError: '',
+  };
+}
+
+let queueState: WebhookQueueState = loadWebhookQueueState();
+
+function persistWebhookQueueState(): void {
+  try {
+    fs.writeFileSync(
+      WEBHOOK_QUEUE_PATH,
+      JSON.stringify(
+        {
+          ...queueState,
+          pending: queueState.pending.slice(-200),
+          recentProcessedIds: queueState.recentProcessedIds.slice(-500),
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+  } catch (err) {
+    console.warn('Unable to persist webhook queue state:', err);
+  }
+}
+
+function formatMsFormsSummary(
+  body: Record<string, unknown>,
+  meta: {
+    externalTicketId: string;
+    requesterName: string;
+    requesterTeam: string;
+    priority: string;
+    submittedAtMs: number;
+  }
+): string {
+  const lines: string[] = [
+    `Source: Analytics & Data Request Form – Hoora (Microsoft Forms)`,
+    `Reference ID: ${meta.externalTicketId}`,
+    `Submitted By: ${meta.requesterName}`,
+    `Requesting Team: ${meta.requesterTeam}`,
+    `Priority: ${meta.priority}`,
+    `Submitted On: ${new Date(meta.submittedAtMs).toISOString()}`,
+  ];
+
+  const answers = body.answers;
+  if (Array.isArray(answers)) {
+    answers.forEach((item, idx) => {
+      if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        const q = String(rec.question || rec.label || `Question ${idx + 1}`).trim();
+        const a = String(rec.answer || rec.value || '').trim();
+        if (q && a) lines.push(`${q}: ${a}`);
+      }
+    });
+  } else if (answers && typeof answers === 'object') {
+    Object.entries(answers as Record<string, unknown>).forEach(([k, v]) => {
+      const val = String(v ?? '').trim();
+      if (val) lines.push(`${k}: ${val}`);
+    });
+  }
+
+  const ignoredKeys = new Set(['answers', 'responses', 'secret']);
+  Object.entries(body).forEach(([k, v]) => {
+    if (ignoredKeys.has(k) || v === null || v === undefined) return;
+    if (typeof v === 'object') return;
+    const val = String(v).trim();
+    if (!val) return;
+    if (!lines.some((l) => l.toLowerCase().startsWith(`${k.toLowerCase()}:`))) {
+      lines.push(`${k}: ${val}`);
+    }
+  });
+
+  return lines.join('\n').slice(0, 4000);
+}
+
+function normalizeServerMsFormsPayload(
+  rawBody: unknown
+): { ok: true; item: QueuedWebhookSubmission } | { ok: false; error: string } {
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return { ok: false, error: 'Payload must be a JSON object.' };
+  }
+  const body = rawBody as Record<string, unknown>;
+  const rawResponseId = String(
+    body.responseId ||
+      body.submissionId ||
+      body.ticketId ||
+      body.id ||
+      ''
+  ).trim();
+  const title = String(
+    body.title ||
+      body.requestTitle ||
+      body.subject ||
+      body.summary ||
+      body['Request Title'] ||
+      body['Task Title'] ||
+      ''
+  ).trim();
+
+  if (!title) {
+    return {
+      ok: false,
+      error: 'Microsoft Forms payload must include a non-empty title / requestTitle.',
+    };
+  }
+
+  const fallbackHash = crypto
+    .createHash('sha1')
+    .update(`${title}|${String(body.responderEmail || body.requesterName || '')}|${String(body.submittedAt || body.submitDate || '')}`)
+    .digest('hex')
+    .slice(0, 10)
+    .toUpperCase();
+  const cleanId = rawResponseId
+    ? rawResponseId.replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '')
+    : fallbackHash;
+  const externalTicketId = (
+    cleanId.toUpperCase().startsWith('MSF-') ? cleanId : `MSF-${cleanId}`
+  ).slice(0, 128);
+
+  const submittedRaw =
+    body.submittedAt || body.submitDate || body.createdAt || body.timestamp;
+  const parsedSubmitted = submittedRaw ? Date.parse(String(submittedRaw)) : NaN;
+  const submittedAtMs =
+    !Number.isNaN(parsedSubmitted) && parsedSubmitted > 0
+      ? parsedSubmitted
+      : Date.now();
+
+  const requesterName = String(
+    body.requesterName ||
+      body.responderName ||
+      body.submittedBy ||
+      body.name ||
+      body.responder ||
+      body.responderEmail ||
+      body['Submitted By'] ||
+      'Microsoft Forms Respondent'
+  )
+    .trim()
+    .slice(0, 100);
+
+  const requesterTeam = String(
+    body.requestingTeam ||
+      body.requesterTeam ||
+      body.team ||
+      body.department ||
+      body['Requesting Team'] ||
+      'Hoora Team'
+  )
+    .trim()
+    .slice(0, 100);
+
+  const priority = normalizePriorityValue(
+    body.priority || body.urgency || body['Priority']
+  );
+  const taskType = normalizeTaskTypeValue(
+    body.taskType || body.category || body.requestType || body['Request Type']
+  );
+
+  const slaHours = Number(body.tatHours || body.slaHours);
+  const parsedDeadline = body.deadline ? Date.parse(String(body.deadline)) : NaN;
+  const tatDeadlineMs =
+    !Number.isNaN(parsedDeadline) && parsedDeadline > submittedAtMs
+      ? parsedDeadline
+      : !Number.isNaN(slaHours) && slaHours > 0
+        ? submittedAtMs + slaHours * 3600000
+        : submittedAtMs + (priority === 'high' ? 4 : 24) * 3600000;
+  const tatLabel =
+    !Number.isNaN(slaHours) && slaHours > 0
+      ? slaHours >= 24
+        ? `${Math.round(slaHours / 24)} Day(s)`
+        : `${slaHours} Hours`
+      : priority === 'high'
+        ? '4 Hours'
+        : '1 Day';
+
+  const description = String(
+    body.description ||
+      body.details ||
+      body.requestDetails ||
+      body['Description'] ||
+      ''
+  )
+    .trim()
+    .slice(0, 1000);
+
+  const externalUrl = sanitizeHttpUrl(
+    body.responseUrl || body.formUrl || body.url,
+    MS_FORMS_OFFICIAL_URL
+  );
+
+  return {
+    ok: true,
+    item: {
+      sourceSystem: 'microsoft_forms',
+      externalTicketId,
+      title: title.slice(0, 200),
+      description,
+      requesterName: requesterName || 'Microsoft Forms Respondent',
+      requesterTeam: requesterTeam || 'Hoora Team',
+      priority,
+      taskType,
+      tatLabel: tatLabel.slice(0, 60),
+      tatDeadlineMs,
+      submittedAtMs,
+      externalUrl,
+      submittedResponseSummary: formatMsFormsSummary(body, {
+        externalTicketId,
+        requesterName: requesterName || 'Microsoft Forms Respondent',
+        requesterTeam: requesterTeam || 'Hoora Team',
+        priority,
+        submittedAtMs,
+      }),
+      rawPayloadSnapshot: JSON.stringify(body).slice(0, 4000),
+      receivedAtMs: Date.now(),
+    },
+  };
+}
+
+function normalizeServerLaunchpadPayload(
+  rawBody: unknown
+): { ok: true; item: QueuedWebhookSubmission } | { ok: false; error: string } {
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return { ok: false, error: 'Payload must be a JSON object.' };
+  }
+  const body = rawBody as Record<string, unknown>;
+  const externalTicketId = String(body.ticketKey || body.ticketId || '')
+    .trim()
+    .slice(0, 128);
+  const title = String(body.title || '').trim();
+  if (!externalTicketId) {
+    return { ok: false, error: 'Payload must include ticketId or ticketKey.' };
+  }
+  if (!title) {
+    return { ok: false, error: 'Payload must include a non-empty ticket title.' };
+  }
+
+  const reporter =
+    body.reporter && typeof body.reporter === 'object'
+      ? (body.reporter as Record<string, unknown>)
+      : {};
+  const priority = normalizePriorityValue(body.priority);
+  const taskType = normalizeTaskTypeValue(body.category);
+  const slaHours = Number(body.slaHours);
+  const now = Date.now();
+  const tatLabel =
+    !Number.isNaN(slaHours) && slaHours > 0
+      ? slaHours >= 24
+        ? `${Math.round(slaHours / 24)} Day(s)`
+        : `${slaHours} Hours`
+      : '4 Hours';
+  const tatDeadlineMs =
+    now + (!Number.isNaN(slaHours) && slaHours > 0 ? slaHours : 4) * 3600000;
+
+  return {
+    ok: true,
+    item: {
+      sourceSystem: 'hoora_launchpad',
+      externalTicketId,
+      title: title.slice(0, 200),
+      description: String(body.description || '').trim().slice(0, 1000),
+      requesterName: String(reporter.name || 'Launchpad User')
+        .trim()
+        .slice(0, 100),
+      requesterTeam: String(reporter.team || 'Hoora Product')
+        .trim()
+        .slice(0, 100),
+      priority,
+      taskType,
+      tatLabel,
+      tatDeadlineMs,
+      submittedAtMs: now,
+      externalUrl: sanitizeHttpUrl(
+        body.url,
+        `https://launchpad.hoora.online/browse/${encodeURIComponent(externalTicketId)}`
+      ),
+      submittedResponseSummary: `Source: Hoora Launchpad\nTicket ID: ${externalTicketId}\nReporter: ${String(reporter.name || 'Launchpad User')} (${String(reporter.team || 'Hoora Product')})\nPriority: ${priority}`,
+      rawPayloadSnapshot: JSON.stringify(body).slice(0, 4000),
+      receivedAtMs: now,
+    },
+  };
+}
+
+const sseClients = new Set<Response>();
+
+function broadcastSseEvent(eventName: string, data: unknown): void {
+  const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
+  sseClients.forEach((client) => {
+    try {
+      client.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
+  });
+}
+
+function enqueueWebhookItem(item: QueuedWebhookSubmission): {
+  deduplicated: boolean;
+} {
+  const key = item.externalTicketId.toLowerCase();
+  const alreadyPending = queueState.pending.some(
+    (p) => p.externalTicketId.toLowerCase() === key
+  );
+  const alreadyProcessed = queueState.recentProcessedIds.some(
+    (id) => id.toLowerCase() === key
+  );
+  if (alreadyPending || alreadyProcessed) {
+    queueState.lastWebhookAtMs = Date.now();
+    queueState.lastWebhookStatus = 'duplicate';
+    queueState.lastWebhookError = `Deduplicated ${item.externalTicketId}`;
+    persistWebhookQueueState();
+    return { deduplicated: true };
+  }
+
+  queueState.pending.push(item);
+  queueState.lastWebhookAtMs = Date.now();
+  queueState.lastWebhookStatus = 'success';
+  queueState.lastWebhookError = '';
+  persistWebhookQueueState();
+  broadcastSseEvent('webhook_submission', item);
+  return { deduplicated: false };
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '64kb' }));
@@ -102,6 +579,164 @@ async function startServer() {
     }
     const allowlist = getAdminEmailAllowlist();
     res.json({ canBootstrapAdmin: allowlist.has(verifiedUser.email) });
+  });
+
+  app.post('/api/webhooks/microsoft-forms', (req: Request, res: Response) => {
+    const secret = (process.env.MS_FORMS_WEBHOOK_SECRET || '').trim();
+    if (!secret) {
+      res.status(503).json({
+        ok: false,
+        error:
+          'MS_FORMS_WEBHOOK_SECRET is not configured on the server. Set it in environment secrets before connecting Power Automate.',
+      });
+      return;
+    }
+    if (!verifyWebhookSecret(req, secret)) {
+      res.status(401).json({ ok: false, error: 'Invalid or missing webhook secret.' });
+      return;
+    }
+
+    const parsed = normalizeServerMsFormsPayload(req.body);
+    if (!parsed.ok) {
+      const errMsg = 'error' in parsed ? parsed.error : 'Invalid Microsoft Forms payload.';
+      queueState.lastWebhookAtMs = Date.now();
+      queueState.lastWebhookStatus = 'failed';
+      queueState.lastWebhookError = errMsg;
+      persistWebhookQueueState();
+      res.status(400).json({ ok: false, error: errMsg });
+      return;
+    }
+
+    const result = enqueueWebhookItem(parsed.item);
+    res.status(result.deduplicated ? 200 : 202).json({
+      ok: true,
+      queued: !result.deduplicated,
+      deduplicated: result.deduplicated,
+      externalTicketId: parsed.item.externalTicketId,
+    });
+  });
+
+  app.post('/api/webhooks/hoora-launchpad', (req: Request, res: Response) => {
+    const secret = (process.env.LAUNCHPAD_WEBHOOK_SECRET || '').trim();
+    if (!secret) {
+      res.status(503).json({
+        ok: false,
+        error:
+          'LAUNCHPAD_WEBHOOK_SECRET is not configured on the server. Set it in environment secrets before connecting Hoora Launchpad.',
+      });
+      return;
+    }
+    if (!verifyWebhookSecret(req, secret)) {
+      res.status(401).json({ ok: false, error: 'Invalid or missing webhook secret.' });
+      return;
+    }
+
+    const parsed = normalizeServerLaunchpadPayload(req.body);
+    if (!parsed.ok) {
+      const errMsg = 'error' in parsed ? parsed.error : 'Invalid Launchpad payload.';
+      queueState.lastWebhookAtMs = Date.now();
+      queueState.lastWebhookStatus = 'failed';
+      queueState.lastWebhookError = errMsg;
+      persistWebhookQueueState();
+      res.status(400).json({ ok: false, error: errMsg });
+      return;
+    }
+
+    const result = enqueueWebhookItem(parsed.item);
+    res.status(result.deduplicated ? 200 : 202).json({
+      ok: true,
+      queued: !result.deduplicated,
+      deduplicated: result.deduplicated,
+      externalTicketId: parsed.item.externalTicketId,
+    });
+  });
+
+  app.get('/api/integrations/status', async (req: Request, res: Response) => {
+    const admin = await verifyAdminCaller(req);
+    if (!admin) {
+      res.status(403).json({ error: 'Admin authorization required.' });
+      return;
+    }
+    res.json({
+      msFormsWebhookConfigured: Boolean(
+        (process.env.MS_FORMS_WEBHOOK_SECRET || '').trim()
+      ),
+      launchpadWebhookConfigured: Boolean(
+        (process.env.LAUNCHPAD_WEBHOOK_SECRET || '').trim()
+      ),
+      pendingCount: queueState.pending.length,
+      lastWebhookAtMs: queueState.lastWebhookAtMs,
+      lastWebhookStatus: queueState.lastWebhookStatus,
+      lastWebhookError: queueState.lastWebhookError,
+    });
+  });
+
+  app.get('/api/webhooks/pending', async (req: Request, res: Response) => {
+    const admin = await verifyAdminCaller(req);
+    if (!admin) {
+      res.status(403).json({ error: 'Admin authorization required.' });
+      return;
+    }
+    res.json({ items: queueState.pending });
+  });
+
+  app.get('/api/webhooks/stream', async (req: Request, res: Response) => {
+    const admin = await verifyAdminCaller(req);
+    if (!admin) {
+      res.status(403).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+    res.write('retry: 5000\n\n');
+
+    sseClients.add(res);
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': heartbeat\n\n');
+      } catch {
+        clearInterval(heartbeat);
+        sseClients.delete(res);
+      }
+    }, 25000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      sseClients.delete(res);
+    });
+  });
+
+  app.post('/api/webhooks/ack', async (req: Request, res: Response) => {
+    const admin = await verifyAdminCaller(req);
+    if (!admin) {
+      res.status(403).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    const ids: unknown[] = Array.isArray(req.body?.acknowledgedIds)
+      ? req.body.acknowledgedIds
+      : [];
+    const ackSet = new Set(
+      ids
+        .map((id) => String(id || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    if (ackSet.size > 0) {
+      queueState.pending = queueState.pending.filter(
+        (item) => !ackSet.has(item.externalTicketId.toLowerCase())
+      );
+      ackSet.forEach((id) => {
+        if (!queueState.recentProcessedIds.some((r) => r.toLowerCase() === id)) {
+          queueState.recentProcessedIds.push(id);
+        }
+      });
+      queueState.recentProcessedIds = queueState.recentProcessedIds.slice(-500);
+      persistWebhookQueueState();
+    }
+    res.json({ ok: true, pendingCount: queueState.pending.length });
   });
 
   if (!IS_PRODUCTION) {

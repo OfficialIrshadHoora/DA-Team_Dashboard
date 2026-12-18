@@ -8,6 +8,7 @@ import {
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -1144,6 +1145,9 @@ export function subscribeTasks(
           externalSource: (data.externalSource as ExternalSource) || 'none',
           externalTicketId: String(data.externalTicketId || ''),
           externalUrl: String(data.externalUrl || ''),
+          requesterName: String(data.requesterName || ''),
+          requesterTeam: String(data.requesterTeam || ''),
+          submittedResponseSummary: String(data.submittedResponseSummary || ''),
           createdAtMs: toMillis(data.createdAt),
           updatedAtMs: toMillis(data.updatedAt),
         };
@@ -1270,8 +1274,10 @@ export function subscribeIncomingRequests(
           workspaceId: String(data.workspaceId),
           externalTicketId: String(data.externalTicketId),
           sourceSystem:
-            (data.sourceSystem as 'hoora_launchpad' | 'google_sheets') ||
-            'hoora_launchpad',
+            (data.sourceSystem as
+              | 'hoora_launchpad'
+              | 'microsoft_forms'
+              | 'google_sheets') || 'hoora_launchpad',
           title: String(data.title),
           description: String(data.description || ''),
           requesterName: String(data.requesterName || ''),
@@ -2133,9 +2139,273 @@ export async function markAllNotificationsRead(
   }
 }
 
+export async function createUnassignedTaskFromExternal(input: {
+  taskCode: string;
+  externalTicketId: string;
+  externalSource: 'microsoft_forms' | 'hoora_launchpad';
+  title: string;
+  description: string;
+  taskType: TaskType;
+  priority: TaskPriority;
+  tatLabel: string;
+  tatDeadlineMs: number;
+  submittedAtMs: number;
+  externalUrl: string;
+  requesterName: string;
+  requesterTeam: string;
+  submittedResponseSummary: string;
+  actorUid: string;
+  actorMemberId: string;
+  actorName: string;
+  actorRole: UserRole;
+}): Promise<{ taskId: string; deduplicated: boolean }> {
+  const safeSlug = input.externalTicketId
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 96);
+  const id = `task_ext_${safeSlug || Date.now().toString(36)}`;
+  const now = Date.now();
+  const cleanTitle = input.title.trim().slice(0, 200) || 'External Request';
+  const cleanCode = input.taskCode.trim().slice(0, 32) || 'HR-101';
+
+  try {
+    const ref = doc(db, 'tasks', id);
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      return { taskId: id, deduplicated: true };
+    }
+
+    const dupQuery = query(
+      collection(db, 'tasks'),
+      where('workspaceId', '==', WORKSPACE_ID),
+      where('externalTicketId', '==', input.externalTicketId.trim().slice(0, 128)),
+      limit(1)
+    );
+    const dupSnap = await getDocs(dupQuery);
+    if (!dupSnap.empty) {
+      return { taskId: dupSnap.docs[0].id, deduplicated: true };
+    }
+
+    const batch = writeBatch(db);
+    batch.set(ref, {
+      workspaceId: WORKSPACE_ID,
+      taskCode: cleanCode,
+      title: cleanTitle,
+      description: input.description.trim().slice(0, 1000),
+      taskType: input.taskType,
+      source: 'direct_team',
+      priority: normalizeTaskPriority(input.priority),
+      status: 'pending',
+      approvalStatus: 'not_required',
+      assigneeId: '',
+      assigneeName: '',
+      intendedAssigneeId: '',
+      intendedAssigneeName: '',
+      allottedByName: input.requesterName.trim().slice(0, 100) || 'External Form',
+      createdByUid: input.actorUid,
+      requestedByUid: input.actorUid,
+      requestedByMemberId: input.actorMemberId,
+      requestedByName: input.requesterName.trim().slice(0, 100) || 'External Form',
+      requestedByRole: input.actorRole,
+      submittedAtMs: input.submittedAtMs || now,
+      reviewedByUid: '',
+      reviewedByName: '',
+      reviewedAtMs: 0,
+      rejectionReason: '',
+      tatLabel: input.tatLabel.trim().slice(0, 60) || '1 Day',
+      tatDeadlineMs:
+        input.tatDeadlineMs > 0 ? input.tatDeadlineMs : now + 24 * 3600000,
+      updateNote: `Submitted via ${
+        input.externalSource === 'microsoft_forms'
+          ? 'Microsoft Forms'
+          : 'Hoora Launchpad'
+      } (${input.externalTicketId.trim().slice(0, 128)})`,
+      delayReason: '',
+      improvementNote: '',
+      completedAtMs: 0,
+      externalSource: input.externalSource,
+      externalTicketId: input.externalTicketId.trim().slice(0, 128),
+      externalUrl: input.externalUrl.trim().slice(0, 500),
+      requesterName: input.requesterName.trim().slice(0, 100),
+      requesterTeam: input.requesterTeam.trim().slice(0, 100),
+      submittedResponseSummary: input.submittedResponseSummary.trim().slice(0, 4000),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    addAuditLogToBatch(
+      batch,
+      {
+        taskId: id,
+        taskCode: cleanCode,
+        taskTitle: cleanTitle,
+        action: 'imported',
+        actorUid: input.actorUid,
+        actorMemberId: input.actorMemberId,
+        actorName: input.actorName,
+        actorRole: input.actorRole,
+        intendedAssigneeId: '',
+        intendedAssigneeName: '',
+        fromStatus: '',
+        toStatus: 'pending',
+        note: `Captured from ${
+          input.externalSource === 'microsoft_forms'
+            ? 'Microsoft Forms'
+            : 'Hoora Launchpad'
+        } (${input.externalTicketId}) by ${input.requesterName || 'Requester'} — awaiting assignment`,
+      },
+      now
+    );
+
+    await batch.commit();
+    return { taskId: id, deduplicated: false };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `tasks/${id}`);
+  }
+}
+
+export async function assignUnassignedTask(
+  task: TaskItem,
+  assignee: TeamMember,
+  actorContext: {
+    uid: string;
+    memberId: string;
+    name: string;
+    role: UserRole;
+  }
+): Promise<void> {
+  await assertOperationalAssignee(assignee.id);
+  const now = Date.now();
+  const cleanAssigneeName = assignee.name.trim().slice(0, 100) || 'Team Member';
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'tasks', task.id), {
+      assigneeId: assignee.id,
+      assigneeName: cleanAssigneeName,
+      intendedAssigneeId: assignee.id,
+      intendedAssigneeName: cleanAssigneeName,
+      status: 'allotted',
+      allottedByName: actorContext.name.trim().slice(0, 100) || 'Admin',
+      updatedAt: serverTimestamp(),
+    });
+
+    addAuditLogToBatch(
+      batch,
+      {
+        taskId: task.id,
+        taskCode: task.taskCode,
+        taskTitle: task.title,
+        action: 'reassigned',
+        actorUid: actorContext.uid,
+        actorMemberId: actorContext.memberId,
+        actorName: actorContext.name,
+        actorRole: actorContext.role,
+        intendedAssigneeId: assignee.id,
+        intendedAssigneeName: cleanAssigneeName,
+        fromStatus: task.status,
+        toStatus: 'allotted',
+        note: `Assigned incoming request to ${cleanAssigneeName}`,
+      },
+      now
+    );
+
+    if (assignee.id !== actorContext.memberId) {
+      addNotificationToBatch(
+        batch,
+        {
+          recipientMemberId: assignee.id,
+          type: 'task_assigned',
+          taskId: task.id,
+          taskCode: task.taskCode,
+          title: `Request assigned: ${task.title}`,
+          message: `${actorContext.name} assigned ${task.taskCode} (${task.tatLabel}).`,
+          actorName: actorContext.name,
+        },
+        now
+      );
+    }
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `tasks/${task.id}`);
+  }
+}
+
+export async function selfAssignUnassignedTask(
+  task: TaskItem,
+  member: TeamMember,
+  user: User
+): Promise<void> {
+  if (isReadOnlyRole(member.role)) {
+    throw new Error('View-only accounts cannot self-assign tasks.');
+  }
+  await assertOperationalAssignee(member.id);
+  const cleanName = member.name.trim().slice(0, 100) || 'Team Member';
+  const taskRef = doc(db, 'tasks', task.id);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(taskRef);
+      if (!snap.exists()) {
+        throw new Error('This request is no longer available.');
+      }
+      const data = snap.data() as Record<string, unknown>;
+      const existingAssigneeId = String(data.assigneeId || '').trim();
+      const existingStatus = String(data.status || '');
+      if (existingAssigneeId || existingStatus !== 'pending') {
+        const claimedBy = String(data.assigneeName || 'another team member');
+        throw new Error(
+          `This request was already claimed by ${claimedBy}.`
+        );
+      }
+
+      tx.update(taskRef, {
+        assigneeId: member.id,
+        assigneeName: cleanName,
+        intendedAssigneeId: member.id,
+        intendedAssigneeName: cleanName,
+        status: 'in_progress',
+        updatedAt: serverTimestamp(),
+      });
+    });
+
+    const now = Date.now();
+    try {
+      const logId = makeDocId('audit');
+      await setDoc(doc(db, 'taskAuditLogs', logId), {
+        workspaceId: WORKSPACE_ID,
+        taskId: task.id,
+        taskCode: task.taskCode,
+        taskTitle: task.title,
+        action: 'reassigned',
+        actorUid: user.uid,
+        actorMemberId: member.id,
+        actorName: cleanName,
+        actorRole: member.role,
+        intendedAssigneeId: member.id,
+        intendedAssigneeName: cleanName,
+        fromStatus: 'pending',
+        toStatus: 'in_progress',
+        note: `${cleanName} self-assigned incoming request`,
+        timestampMs: now,
+        createdAt: serverTimestamp(),
+      });
+    } catch (auditErr) {
+      console.warn('Self-assignment audit log write skipped:', auditErr);
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('already claimed')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, `tasks/${task.id}`);
+  }
+}
+
 export async function createIncomingRequest(input: {
   externalTicketId: string;
-  sourceSystem: 'hoora_launchpad' | 'google_sheets';
+  sourceSystem: 'hoora_launchpad' | 'microsoft_forms' | 'google_sheets';
   title: string;
   description: string;
   requesterName: string;

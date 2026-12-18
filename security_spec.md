@@ -16,9 +16,10 @@
    - Only `Admin` can directly assign tasks to operational team members (`memberId != 'mem_irshad'`) with an immediate active status (`approved` / `allotted` / `in_progress` / `pending` / `completed`).
    - Non-Admin `Resource` users creating a task for another operational team member MUST submit it with `status == 'pending_approval'`, `approvalStatus == 'pending_approval'`, `assigneeId == ''`, `assigneeName == ''`, `intendedAssigneeId` pointing to a valid operational member, `requestedByUid == request.auth.uid`, and `reviewedByUid == ''` / `reviewedAtMs == 0`.
    - Non-Admin `Resource` users can only create immediately active tasks for **themselves** (`assigneeId == myMemberId()`, `source in ['direct_team', 'self_initiative']`, `approvalStatus == 'not_required'`).
-   - Non-admins CANNOT approve, reject, reassign, change `assigneeId`, change `intendedAssigneeId`, change `approvalStatus`, or set `status` to `'approved'`, `'allotted'`, or `'rejected'`.
+   - Non-admins CANNOT approve, reject, reassign, change `assigneeId` on already-assigned tasks, change `intendedAssigneeId`, change `approvalStatus`, or set `status` to `'approved'`, `'allotted'`, or `'rejected'`.
+   - **Unassigned Incoming Requests & Atomic Self-Assignment**: Admin-ingested incoming requests (from Microsoft Forms or Hoora Launchpad) may enter `/tasks` with `status == 'pending'`, `assigneeId == ''`, `assigneeName == ''`, and `approvalStatus == 'not_required'`. Any operational member may atomically claim an unassigned `pending` request strictly for themselves (`existing().assigneeId == '' && incoming().assigneeId == myMemberId()`), preventing concurrent double-claims.
 5. **Admin-Only Activity History, Incoming Requests & Integration Sync Logs**:
-   - `/taskAuditLogs/{logId}`: Only `Admin` can read (`get`, `list`) or delete (for history clear / workspace reset). Updates are disallowed (`allow update: if false`). Authenticated operational members may append valid task event logs (`created_direct`, `submitted_for_approval`, `status_changed`, `task_completed`, `deadline_changed`, `cancelled`) on creation.
+   - `/taskAuditLogs/{logId}`: Only `Admin` can read (`get`, `list`) or delete (for history clear / workspace reset). Updates are disallowed (`allow update: if false`). Authenticated operational members may append valid task event logs (`created_direct`, `submitted_for_approval`, `status_changed`, `task_completed`, `deadline_changed`, `cancelled`, or self-claim `reassigned` where `intendedAssigneeId == myMemberId()`) on creation.
    - `/incomingRequests/{requestId}` and `/syncLogs/{logId}`: Strictly restricted to `Admin` for all reads and writes (`get`, `list`, `create`, `update`, `delete`).
 6. **Notification & Priority Integrity**:
    - Assignment notifications (`task_assigned`, `request_approved`, `request_rejected`, `priority_escalated`, `team_invitation`) can ONLY be created by `Admin`, guaranteeing intended assignees never receive assignment alerts prior to Admin approval.
@@ -36,9 +37,10 @@
 6. Non-Admin attempting to add, modify, or remove any `/members/{id}` or `/invitations/{token}`.
 7. Resource attempting to bypass approval by creating a task for another `assigneeId` with `status: 'approved'` or `status: 'allotted'`.
 8. Resource attempting to approve or reject a `pending_approval` task via direct Firestore `updateDoc`.
-9. Non-admin attempting to reassign an existing task by mutating `assigneeId` or `approvalStatus`.
+9. Non-admin attempting to reassign an already-assigned task or self-assign a task to another team member.
 10. Resource attempting to edit `tatDeadlineMs` on an Admin-allotted or Admin-approved task.
 11. Non-Admin attempting to read/list `/taskAuditLogs`, `/incomingRequests`, or `/syncLogs`.
 12. Non-Admin attempting to delete `/taskAuditLogs/{id}` or read `/memberContacts/{otherId}` (PII leak).
 13. Any client attempting a Shadow Update with an unexpected ghost field (`isVerified: true`).
 14. Any user creating a task or incomingRequest with `priority: 'urgent'`.
+15. Two team members attempting concurrent self-assignment on an already-claimed task (`existing().assigneeId != ''`).

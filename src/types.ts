@@ -24,7 +24,11 @@ export type ApprovalStatus =
   | 'approved'
   | 'rejected';
 
-export type ExternalSource = 'none' | 'google_sheets' | 'hoora_launchpad';
+export type ExternalSource =
+  | 'none'
+  | 'microsoft_forms'
+  | 'hoora_launchpad'
+  | 'google_sheets';
 
 export type WorkspaceView =
   | 'tasks'
@@ -118,6 +122,9 @@ export interface TaskItem {
   externalSource: ExternalSource;
   externalTicketId: string;
   externalUrl: string;
+  requesterName?: string;
+  requesterTeam?: string;
+  submittedResponseSummary?: string;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -187,7 +194,7 @@ export interface IncomingAnalyticsRequest {
   id: string;
   workspaceId: string;
   externalTicketId: string;
-  sourceSystem: 'hoora_launchpad' | 'google_sheets';
+  sourceSystem: 'hoora_launchpad' | 'microsoft_forms' | 'google_sheets';
   title: string;
   description: string;
   requesterName: string;
@@ -217,8 +224,8 @@ export interface WorkspaceSettings {
 export interface IntegrationSyncLog {
   id: string;
   workspaceId: string;
-  sourceSystem: 'hoora_launchpad' | 'google_sheets';
-  direction: 'inbound_webhook' | 'sheet_import' | 'sheet_export';
+  sourceSystem: 'hoora_launchpad' | 'microsoft_forms' | 'google_sheets';
+  direction: 'inbound_webhook' | 'forms_sync' | 'sheet_import' | 'sheet_export';
   status: 'success' | 'partial' | 'failed';
   processedCount: number;
   duplicateCount: number;

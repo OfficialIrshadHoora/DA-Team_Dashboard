@@ -20,7 +20,10 @@ import { AuthGate } from './components/AuthGate';
 import { CalendarWorkloadView } from './components/CalendarWorkloadView';
 import { DailyChecklist } from './components/DailyChecklist';
 import { ImprovementModal } from './components/ImprovementModal';
-import { IncomingRequests } from './components/IncomingRequests';
+import {
+  IncomingRequests,
+  IntegrationStatusSummary,
+} from './components/IncomingRequests';
 import { NotificationBell } from './components/NotificationBell';
 import { PendingApprovals } from './components/PendingApprovals';
 import { PerformanceReport } from './components/PerformanceReport';
@@ -38,6 +41,7 @@ import {
   acceptInvitation,
   approveClaimedInvitation,
   approveTaskRequest,
+  assignUnassignedTask,
   cancelPendingRequest,
   checkAdminBootstrapEligibility,
   claimOpenInvitation,
@@ -46,6 +50,7 @@ import {
   createIncomingRequest,
   createInvitation,
   createTaskDoc,
+  createUnassignedTaskFromExternal,
   deleteTaskDoc,
   ensureAdminSetup,
   fetchClaimedInvitationForUid,
@@ -66,6 +71,7 @@ import {
   resolveAdminMemberId,
   revokeInvitation,
   saveWorkspaceSettings,
+  selfAssignUnassignedTask,
   subscribeIncomingRequests,
   subscribeInvitations,
   subscribeMemberContacts,
@@ -84,8 +90,7 @@ import {
 } from './services/hooraService';
 import {
   normalizeLaunchpadWebhookPayload,
-  parseAndReconcileSheetImport,
-  SheetImportCandidate,
+  normalizeMicrosoftFormsPayload,
 } from './services/integrationService';
 import {
   AppNotification,
@@ -114,6 +119,7 @@ import {
   isLegacyRemovedMember,
   isOfficialTask,
   isSuperAdminEmail,
+  isUnassignedIncomingTask,
   resolveHistoricalMemberName,
   ROLE_META,
   sanitizeDisplayEmail,
@@ -171,6 +177,15 @@ export default function App() {
   const [workspaceSettings, setWorkspaceSettings] = useState<WorkspaceSettings>(
     DEFAULT_WORKSPACE_SETTINGS
   );
+  const [integrationStatus, setIntegrationStatus] =
+    useState<IntegrationStatusSummary>({
+      msFormsWebhookConfigured: false,
+      launchpadWebhookConfigured: false,
+      pendingCount: 0,
+      lastWebhookAtMs: 0,
+      lastWebhookStatus: 'idle',
+      lastWebhookError: '',
+    });
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [activeView, setActiveView] = useState<WorkspaceView>('tasks');
@@ -187,6 +202,9 @@ export default function App() {
   const checkedAcceptedInvitesRef = useRef<Set<string>>(new Set());
   const checkedTatAlertIdsRef = useRef<Set<string>>(new Set());
   const existingNotificationIdsRef = useRef<Set<string>>(new Set());
+  const syncingWebhookIdsRef = useRef<Set<string>>(new Set());
+  const tasksRef = useRef<TaskItem[]>([]);
+  tasksRef.current = tasks;
   const inviteTokenRef = useRef(inviteTokenFromUrl);
   inviteTokenRef.current = inviteTokenFromUrl;
 
@@ -550,6 +568,264 @@ export default function App() {
     };
   }, [enrichedMembers, userLink, user, adminUser, adminMemberId, effectiveRole]);
 
+  // Live Admin bridge syncing Microsoft Forms & Hoora Launchpad webhook submissions into Firestore
+  useEffect(() => {
+    if (!authReady || !user || !userLink || !adminUser) return;
+
+    let cancelled = false;
+    let streamController: AbortController | null = null;
+    let reconnectTimer: number | null = null;
+    let codeOffset = 0;
+
+    const computeNextCode = () => {
+      const nums = tasksRef.current
+        .map((t) => Number(t.taskCode.replace(/\D/g, '')))
+        .filter((n) => !Number.isNaN(n) && n > 0);
+      const next = (nums.length ? Math.max(...nums) + 1 : 101) + codeOffset;
+      codeOffset += 1;
+      return `HR-${next}`;
+    };
+
+    const refreshStatus = async (token: string) => {
+      try {
+        const resp = await fetch('/api/integrations/status', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!resp.ok || cancelled) return;
+        const data = (await resp.json()) as IntegrationStatusSummary;
+        setIntegrationStatus(data);
+      } catch {
+        // Ignore transient status fetch failure
+      }
+    };
+
+    const ackIds = async (token: string, ids: string[]) => {
+      if (ids.length === 0) return;
+      try {
+        await fetch('/api/webhooks/ack', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ acknowledgedIds: ids }),
+        });
+      } catch {
+        // Will be retried on next pending check
+      }
+    };
+
+    const ingestItem = async (
+      item: {
+        sourceSystem: 'microsoft_forms' | 'hoora_launchpad';
+        externalTicketId: string;
+        title: string;
+        description: string;
+        requesterName: string;
+        requesterTeam: string;
+        priority: TaskPriority;
+        taskType: TaskType;
+        tatLabel: string;
+        tatDeadlineMs: number;
+        submittedAtMs: number;
+        externalUrl: string;
+        submittedResponseSummary: string;
+        rawPayloadSnapshot: string;
+      }
+    ): Promise<boolean> => {
+      const key = String(item.externalTicketId || '').trim().toLowerCase();
+      if (!key || syncingWebhookIdsRef.current.has(key)) return false;
+      syncingWebhookIdsRef.current.add(key);
+
+      try {
+        if (item.sourceSystem === 'microsoft_forms') {
+          const res = await createUnassignedTaskFromExternal({
+            taskCode: computeNextCode(),
+            externalTicketId: item.externalTicketId,
+            externalSource: 'microsoft_forms',
+            title: item.title,
+            description: item.description,
+            taskType: item.taskType,
+            priority: item.priority,
+            tatLabel: item.tatLabel,
+            tatDeadlineMs: item.tatDeadlineMs,
+            submittedAtMs: item.submittedAtMs,
+            externalUrl: item.externalUrl,
+            requesterName: item.requesterName,
+            requesterTeam: item.requesterTeam,
+            submittedResponseSummary: item.submittedResponseSummary,
+            actorUid: user.uid,
+            actorMemberId: currentMemberIdForSub || SUPER_ADMIN_MEMBER_ID,
+            actorName: userLink.displayName || user.displayName || 'Admin',
+            actorRole: effectiveRole,
+          });
+          await recordSyncLog({
+            sourceSystem: 'microsoft_forms',
+            direction: 'forms_sync',
+            status: res.deduplicated ? 'partial' : 'success',
+            processedCount: res.deduplicated ? 0 : 1,
+            duplicateCount: res.deduplicated ? 1 : 0,
+            errorMessage: res.deduplicated
+              ? `Deduplicated existing submission ${item.externalTicketId}`
+              : '',
+            payloadSnapshot: item.rawPayloadSnapshot || JSON.stringify(item),
+            actorUid: user.uid,
+            actorName: userLink.displayName || user.displayName || 'Admin',
+          });
+          if (!res.deduplicated) {
+            showNotice(`New Microsoft Forms request synced to All Tasks: ${item.title}`);
+          }
+          return true;
+        }
+
+        const created = await createIncomingRequest({
+          externalTicketId: item.externalTicketId,
+          sourceSystem: 'hoora_launchpad',
+          title: item.title,
+          description: item.description,
+          requesterName: item.requesterName,
+          requesterTeam: item.requesterTeam,
+          priority: item.priority,
+          ticketUrl: item.externalUrl,
+          suggestedTaskType: item.taskType,
+          suggestedTatLabel: item.tatLabel,
+          createdByUid: user.uid,
+        });
+        await recordSyncLog({
+          sourceSystem: 'hoora_launchpad',
+          direction: 'inbound_webhook',
+          status: created.deduplicated ? 'partial' : 'success',
+          processedCount: created.deduplicated ? 0 : 1,
+          duplicateCount: created.deduplicated ? 1 : 0,
+          errorMessage: created.deduplicated
+            ? `Deduplicated existing ticket ${item.externalTicketId}`
+            : '',
+          payloadSnapshot: item.rawPayloadSnapshot || JSON.stringify(item),
+          actorUid: user.uid,
+          actorName: userLink.displayName || user.displayName || 'Admin',
+        });
+        if (!created.deduplicated) {
+          showNotice(`New Launchpad request queued: ${item.externalTicketId}`);
+        }
+        return true;
+      } catch (err) {
+        syncingWebhookIdsRef.current.delete(key);
+        await recordSyncLog({
+          sourceSystem: item.sourceSystem,
+          direction:
+            item.sourceSystem === 'microsoft_forms'
+              ? 'forms_sync'
+              : 'inbound_webhook',
+          status: 'failed',
+          processedCount: 0,
+          duplicateCount: 0,
+          errorMessage:
+            err instanceof Error ? err.message : 'Failed to sync webhook item.',
+          payloadSnapshot: item.rawPayloadSnapshot || JSON.stringify(item),
+          actorUid: user.uid,
+          actorName: userLink.displayName || user.displayName || 'Admin',
+        });
+        return false;
+      }
+    };
+
+    const syncPendingAndConnectStream = async () => {
+      try {
+        const token = await user.getIdToken();
+        if (cancelled) return;
+
+        await refreshStatus(token);
+
+        const pendingResp = await fetch('/api/webhooks/pending', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (pendingResp.ok && !cancelled) {
+          const data = (await pendingResp.json()) as {
+            items?: Array<Parameters<typeof ingestItem>[0]>;
+          };
+          const acked: string[] = [];
+          for (const item of data.items || []) {
+            if (cancelled) break;
+            const ok = await ingestItem(item);
+            if (ok) acked.push(item.externalTicketId);
+          }
+          if (acked.length > 0) {
+            await ackIds(token, acked);
+            await refreshStatus(token);
+          }
+        }
+
+        if (cancelled) return;
+        streamController = new AbortController();
+        const streamResp = await fetch('/api/webhooks/stream', {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: streamController.signal,
+        });
+        if (!streamResp.ok || !streamResp.body) {
+          throw new Error('Webhook stream unavailable');
+        }
+
+        const reader = streamResp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!cancelled) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() || '';
+
+          for (const frame of frames) {
+            const lines = frame.split('\n');
+            let eventName = '';
+            const dataLines: string[] = [];
+            for (const line of lines) {
+              if (line.startsWith('event:')) {
+                eventName = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trim());
+              }
+            }
+            if (eventName === 'webhook_submission' && dataLines.length > 0) {
+              try {
+                const payload = JSON.parse(dataLines.join('\n')) as Parameters<
+                  typeof ingestItem
+                >[0];
+                const freshToken = await user.getIdToken();
+                const ok = await ingestItem(payload);
+                if (ok) {
+                  await ackIds(freshToken, [payload.externalTicketId]);
+                  await refreshStatus(freshToken);
+                }
+              } catch {
+                // Ignore malformed SSE event payload
+              }
+            }
+          }
+        }
+      } catch {
+        // Reconnect below if still active
+      }
+
+      if (!cancelled) {
+        reconnectTimer = window.setTimeout(() => {
+          void syncPendingAndConnectStream();
+        }, 5000);
+      }
+    };
+
+    void syncPendingAndConnectStream();
+
+    return () => {
+      cancelled = true;
+      streamController?.abort();
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+    };
+  }, [authReady, user, userLink, adminUser, currentMemberIdForSub, effectiveRole]);
+
   // Active official tasks assigned to operational resources ONLY
   const officialTasks = useMemo(() => {
     return tasks.filter(
@@ -608,7 +884,9 @@ export default function App() {
       if (!canViewAll) {
         const isRequester =
           t.requestedByUid === user?.uid || t.createdByUid === user?.uid;
-        if (!isOfficialTask(t) && !isRequester) return false;
+        if (!isOfficialTask(t) && !isUnassignedIncomingTask(t) && !isRequester) {
+          return false;
+        }
       }
       if (selectedMemberId !== 'all' && effectiveAssignee !== selectedMemberId) {
         return false;
@@ -663,7 +941,10 @@ export default function App() {
         assigneeDisplay.toLowerCase().includes(q) ||
         intendedDisplay.toLowerCase().includes(q) ||
         t.updateNote.toLowerCase().includes(q) ||
-        t.description.toLowerCase().includes(q)
+        t.description.toLowerCase().includes(q) ||
+        (t.requesterName || '').toLowerCase().includes(q) ||
+        (t.requesterTeam || '').toLowerCase().includes(q) ||
+        (t.externalTicketId || '').toLowerCase().includes(q)
       );
     });
     return sortTasks(list, nowMs);
@@ -845,7 +1126,7 @@ export default function App() {
     updateNote: string;
     externalTicketId?: string;
     externalUrl?: string;
-    externalSource?: 'none' | 'google_sheets' | 'hoora_launchpad';
+    externalSource?: 'none' | 'microsoft_forms' | 'google_sheets' | 'hoora_launchpad';
   }) => {
     if (isReadOnlyViewer || !user) return;
     const assignee =
@@ -942,6 +1223,128 @@ export default function App() {
     } catch (err) {
       showError(err, 'Unable to save task.');
     }
+  };
+
+  const handleQuickAssignTask = async (task: TaskItem, assigneeId: string) => {
+    if (!adminUser || isReadOnlyViewer || !user) return;
+    const assignee = operationalMembers.find((m) => m.id === assigneeId);
+    if (!assignee) {
+      showError(new Error('Selected member is not an active operational resource.'), 'Unable to assign task.');
+      return;
+    }
+    try {
+      await assignUnassignedTask(task, assignee, {
+        uid: user.uid,
+        memberId: currentMember.id,
+        name: currentMember.name,
+        role: effectiveRole,
+      });
+      showNotice(`Assigned ${task.taskCode} to ${assignee.name}.`);
+    } catch (err) {
+      showError(err, 'Unable to assign incoming request.');
+    }
+  };
+
+  const handleSelfAssignTask = async (task: TaskItem) => {
+    if (isReadOnlyViewer || !user) return;
+    try {
+      await selfAssignUnassignedTask(task, currentMember, user);
+      showNotice(`You self-assigned ${task.taskCode}.`);
+    } catch (err) {
+      showError(err, 'Unable to self-assign request.');
+    }
+  };
+
+  const handleCreateTaskFromMicrosoftForm = async (
+    rawJson: string
+  ): Promise<
+    { ok: true; externalTicketId: string; deduplicated: boolean } | { ok: false; error: string }
+  > => {
+    if (isReadOnlyViewer || !user) {
+      return { ok: false, error: 'Read-only accounts cannot sync form requests.' };
+    }
+    const parsed = normalizeMicrosoftFormsPayload(rawJson, tasks);
+    if (!parsed.ok) {
+      const errMsg = 'error' in parsed ? parsed.error : 'Invalid Microsoft Forms payload.';
+      await recordSyncLog({
+        sourceSystem: 'microsoft_forms',
+        direction: 'forms_sync',
+        status: 'failed',
+        processedCount: 0,
+        duplicateCount: 0,
+        errorMessage: errMsg,
+        payloadSnapshot: rawJson,
+        actorUid: user.uid,
+        actorName: currentMember.name,
+      });
+      return { ok: false, error: errMsg };
+    }
+
+    if (parsed.duplicateReason) {
+      await recordSyncLog({
+        sourceSystem: 'microsoft_forms',
+        direction: 'forms_sync',
+        status: 'partial',
+        processedCount: 0,
+        duplicateCount: 1,
+        errorMessage: parsed.duplicateReason,
+        payloadSnapshot: rawJson,
+        actorUid: user.uid,
+        actorName: currentMember.name,
+      });
+      return {
+        ok: true,
+        externalTicketId: parsed.task.externalTicketId,
+        deduplicated: true,
+      };
+    }
+
+    const res = await createUnassignedTaskFromExternal({
+      taskCode: nextTaskCode(),
+      externalTicketId: parsed.task.externalTicketId,
+      externalSource: 'microsoft_forms',
+      title: parsed.task.title,
+      description: parsed.task.description,
+      taskType: parsed.task.taskType,
+      priority: parsed.task.priority,
+      tatLabel: parsed.task.tatLabel,
+      tatDeadlineMs: parsed.task.tatDeadlineMs,
+      submittedAtMs: parsed.task.submittedAtMs,
+      externalUrl: parsed.task.externalUrl,
+      requesterName: parsed.task.requesterName,
+      requesterTeam: parsed.task.requesterTeam,
+      submittedResponseSummary: parsed.task.submittedResponseSummary,
+      actorUid: user.uid,
+      actorMemberId: currentMember.id,
+      actorName: currentMember.name,
+      actorRole: effectiveRole,
+    });
+
+    await recordSyncLog({
+      sourceSystem: 'microsoft_forms',
+      direction: 'forms_sync',
+      status: res.deduplicated ? 'partial' : 'success',
+      processedCount: res.deduplicated ? 0 : 1,
+      duplicateCount: res.deduplicated ? 1 : 0,
+      errorMessage: res.deduplicated
+        ? `Deduplicated existing submission ${parsed.task.externalTicketId}`
+        : '',
+      payloadSnapshot: rawJson,
+      actorUid: user.uid,
+      actorName: currentMember.name,
+    });
+
+    if (!res.deduplicated) {
+      showNotice(
+        `Synced Microsoft Forms request (${parsed.task.externalTicketId}) to All Tasks.`
+      );
+    }
+
+    return {
+      ok: true,
+      externalTicketId: parsed.task.externalTicketId,
+      deduplicated: res.deduplicated,
+    };
   };
 
   if (!authReady || !user || invitationRequired || !userLink) {
@@ -1302,6 +1705,8 @@ export default function App() {
                   setConvertingRequest(null);
                   setTaskModalOpen(true);
                 }}
+                onAssignUnassignedTask={adminUser ? handleQuickAssignTask : undefined}
+                onSelfAssignTask={!adminUser && !isReadOnlyViewer ? handleSelfAssignTask : undefined}
               />
             </div>
           )}
@@ -1408,6 +1813,7 @@ export default function App() {
               currentMember={operationalMembers[0] || currentMember}
               isAdmin={adminUser}
               readOnly={isReadOnlyViewer}
+              integrationStatus={integrationStatus}
               onCreateIncomingRequest={async (payload) => {
                 if (isReadOnlyViewer) {
                   throw new Error('Read-only accounts cannot create incoming requests.');
@@ -1421,6 +1827,7 @@ export default function App() {
                 }
                 return res;
               }}
+              onCreateTaskFromMicrosoftForm={handleCreateTaskFromMicrosoftForm}
               onConvertRequestToTask={(req) => {
                 if (isReadOnlyViewer) return;
                 setEditingTask(null);
@@ -1435,43 +1842,6 @@ export default function App() {
                 } catch (err) {
                   showError(err, 'Unable to dismiss incoming request.');
                 }
-              }}
-              onImportSheetCandidates={async (candidates: SheetImportCandidate[]) => {
-                if (isReadOnlyViewer) {
-                  return { createdCount: 0, approvalCount: 0 };
-                }
-                let createdCount = 0;
-                let approvalCount = 0;
-                for (let i = 0; i < candidates.length; i += 1) {
-                  const c = candidates[i];
-                  const res = await createTaskDoc({
-                    taskCode: c.taskCode || nextTaskCode(i),
-                    title: c.title,
-                    description: c.description,
-                    taskType: c.taskType,
-                    source: c.source,
-                    priority: c.priority,
-                    status: adminUser ? 'allotted' : 'in_progress',
-                    assigneeId: c.assigneeId,
-                    assigneeName: c.assigneeName,
-                    allottedByName: currentMember.name,
-                    createdByUid: user.uid,
-                    actorMemberId: currentMember.id,
-                    actorRole: effectiveRole,
-                    isAdminActor: adminUser,
-                    adminMemberId,
-                    tatLabel: c.tatLabel,
-                    tatDeadlineMs: c.tatDeadlineMs,
-                    updateNote: c.updateNote,
-                    externalSource: 'google_sheets',
-                    externalTicketId: c.externalTicketId,
-                    externalUrl: c.externalUrl,
-                  });
-                  createdCount += 1;
-                  if (res.requiresApproval) approvalCount += 1;
-                }
-                showNotice(`Imported ${createdCount} Google Sheets row(s).`);
-                return { createdCount, approvalCount };
               }}
               onRecordSyncLog={async (input) => {
                 if (isReadOnlyViewer) return;
@@ -1528,54 +1898,64 @@ export default function App() {
                         ? `Deduplicated ${parsed.ticket.externalTicketId}.`
                         : `Retried and queued ${parsed.ticket.externalTicketId}.`
                     );
-                  } else {
-                    const parsed = parseAndReconcileSheetImport(
+                  } else if (log.sourceSystem === 'microsoft_forms') {
+                    const parsed = normalizeMicrosoftFormsPayload(
                       log.payloadSnapshot,
-                      tasks,
-                      operationalMembers,
-                      operationalMembers[0] || currentMember
+                      tasks
                     );
-                    let createdCount = 0;
-                    for (let i = 0; i < parsed.candidates.length; i += 1) {
-                      const c = parsed.candidates[i];
-                      await createTaskDoc({
-                        taskCode: c.taskCode || nextTaskCode(i),
-                        title: c.title,
-                        description: c.description,
-                        taskType: c.taskType,
-                        source: c.source,
-                        priority: c.priority,
-                        status: adminUser ? 'allotted' : 'in_progress',
-                        assigneeId: c.assigneeId,
-                        assigneeName: c.assigneeName,
-                        allottedByName: currentMember.name,
-                        createdByUid: user.uid,
-                        actorMemberId: currentMember.id,
-                        actorRole: effectiveRole,
-                        isAdminActor: adminUser,
-                        adminMemberId,
-                        tatLabel: c.tatLabel,
-                        tatDeadlineMs: c.tatDeadlineMs,
-                        updateNote: c.updateNote,
-                        externalSource: 'google_sheets',
-                        externalTicketId: c.externalTicketId,
-                        externalUrl: c.externalUrl,
+                    if (!parsed.ok) {
+                      const errMsg = 'error' in parsed ? parsed.error : 'Invalid form payload.';
+                      await updateSyncLogRetry(log, {
+                        status: 'failed',
+                        processedCount: 0,
+                        duplicateCount: 0,
+                        errorMessage: errMsg,
                       });
-                      createdCount += 1;
+                      showError(new Error(errMsg), 'Retry failed.');
+                      return;
                     }
+                    if (parsed.duplicateReason) {
+                      await updateSyncLogRetry(log, {
+                        status: 'partial',
+                        processedCount: 0,
+                        duplicateCount: 1,
+                        errorMessage: parsed.duplicateReason,
+                      });
+                      showNotice(parsed.duplicateReason);
+                      return;
+                    }
+                    const res = await createUnassignedTaskFromExternal({
+                      taskCode: nextTaskCode(),
+                      externalTicketId: parsed.task.externalTicketId,
+                      externalSource: 'microsoft_forms',
+                      title: parsed.task.title,
+                      description: parsed.task.description,
+                      taskType: parsed.task.taskType,
+                      priority: parsed.task.priority,
+                      tatLabel: parsed.task.tatLabel,
+                      tatDeadlineMs: parsed.task.tatDeadlineMs,
+                      submittedAtMs: parsed.task.submittedAtMs,
+                      externalUrl: parsed.task.externalUrl,
+                      requesterName: parsed.task.requesterName,
+                      requesterTeam: parsed.task.requesterTeam,
+                      submittedResponseSummary: parsed.task.submittedResponseSummary,
+                      actorUid: user.uid,
+                      actorMemberId: currentMember.id,
+                      actorName: currentMember.name,
+                      actorRole: effectiveRole,
+                    });
                     await updateSyncLogRetry(log, {
-                      status:
-                        parsed.warnings.length > 0 && createdCount === 0
-                          ? 'failed'
-                          : parsed.warnings.length > 0
-                            ? 'partial'
-                            : 'success',
-                      processedCount: createdCount,
-                      duplicateCount: parsed.duplicates.length,
-                      errorMessage: parsed.warnings.join(' | '),
+                      status: res.deduplicated ? 'partial' : 'success',
+                      processedCount: res.deduplicated ? 0 : 1,
+                      duplicateCount: res.deduplicated ? 1 : 0,
+                      errorMessage: res.deduplicated
+                        ? `Deduplicated existing submission ${parsed.task.externalTicketId}`
+                        : '',
                     });
                     showNotice(
-                      `Retry processed ${createdCount} row(s), ${parsed.duplicates.length} deduplicated.`
+                      res.deduplicated
+                        ? `Deduplicated ${parsed.task.externalTicketId}.`
+                        : `Retried and synced ${parsed.task.externalTicketId} to All Tasks.`
                     );
                   }
                 } catch (err) {
@@ -1688,9 +2068,11 @@ export default function App() {
                 externalTicketId: convertingRequest.externalTicketId,
                 externalUrl: convertingRequest.ticketUrl,
                 externalSource:
-                  convertingRequest.sourceSystem === 'google_sheets'
-                    ? 'google_sheets'
-                    : 'hoora_launchpad',
+                  convertingRequest.sourceSystem === 'microsoft_forms'
+                    ? 'microsoft_forms'
+                    : convertingRequest.sourceSystem === 'google_sheets'
+                      ? 'google_sheets'
+                      : 'hoora_launchpad',
               }
             : null
         }

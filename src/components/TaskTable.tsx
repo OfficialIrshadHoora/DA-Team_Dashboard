@@ -7,16 +7,22 @@ import {
   ChevronRight,
   CircleDot,
   Clock,
+  ExternalLink,
+  FileText,
   History,
   Pencil,
   Trash2,
+  UserPlus,
+  X,
   XCircle,
 } from 'lucide-react';
 import { TaskItem, TaskStatus, TeamMember, WorkspaceSettings } from '../types';
 import {
   DEFAULT_WORKSPACE_SETTINGS,
+  EXTERNAL_SOURCE_META,
   formatDeadline,
   formatDurationCompact,
+  formatTimestamp,
   getInitials,
   getTaskDelayMs,
   getTaskRemainingMs,
@@ -26,6 +32,7 @@ import {
   isTaskEscalated,
   isTaskOverdue,
   isTaskTatMissed,
+  isUnassignedIncomingTask,
   resolveHistoricalMemberName,
   TASK_PRIORITY_META,
   TASK_SOURCE_META,
@@ -50,7 +57,23 @@ interface TaskTableProps {
   onOpenImprovement: (task: TaskItem) => void;
   onOpenAudit: (task: TaskItem) => void;
   onCreateTask: () => void;
+  onAssignUnassignedTask?: (task: TaskItem, assigneeId: string) => Promise<void>;
+  onSelfAssignTask?: (task: TaskItem) => Promise<void>;
   fillHeight?: boolean;
+}
+
+function getSafeHttpUrl(raw?: string): string | null {
+  const val = (raw || '').trim();
+  if (!val) return null;
+  try {
+    const parsed = new URL(val);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+  } catch {
+    // Ignore malformed URLs
+  }
+  return null;
 }
 
 const PAGE_SIZE = 25;
@@ -91,12 +114,16 @@ export const TaskTable: React.FC<TaskTableProps> = ({
   onOpenImprovement,
   onOpenAudit,
   onCreateTask,
+  onAssignUnassignedTask,
+  onSelfAssignTask,
   fillHeight = false,
 }) => {
   const memberPool = allMembers || members;
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
   const [page, setPage] = useState(1);
+  const [detailsTask, setDetailsTask] = useState<TaskItem | null>(null);
+  const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
 
   const totalPages = Math.max(1, Math.ceil(tasks.length / PAGE_SIZE));
 
@@ -179,15 +206,17 @@ export const TaskTable: React.FC<TaskTableProps> = ({
               const delayMs = getTaskDelayMs(task);
               const remainingMs = getTaskRemainingMs(task);
 
+              const isUnassigned = isUnassignedIncomingTask(task);
               const canEditStatus =
                 !readOnly && isOfficial && (isAdmin || task.assigneeId === currentMemberId);
               const canEditDetails =
                 !readOnly &&
-                isOfficial &&
-                (isAdmin ||
-                  (task.assigneeId === currentMemberId &&
-                    task.source !== 'allotted' &&
-                    task.approvalStatus !== 'approved'));
+                ((isAdmin && isUnassigned) ||
+                  (isOfficial &&
+                    (isAdmin ||
+                      (task.assigneeId === currentMemberId &&
+                        task.source !== 'allotted' &&
+                        task.approvalStatus !== 'approved'))));
               const canDelete =
                 !readOnly &&
                 (isAdmin ||
@@ -269,6 +298,15 @@ export const TaskTable: React.FC<TaskTableProps> = ({
                       </span>
                       <span aria-hidden="true">·</span>
                       <span>{TASK_SOURCE_META[task.source].shortLabel}</span>
+                      {task.externalSource !== 'none' &&
+                        EXTERNAL_SOURCE_META[task.externalSource]?.shortLabel && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-medium text-blue-700 dark:text-blue-400">
+                              {EXTERNAL_SOURCE_META[task.externalSource].shortLabel}
+                            </span>
+                          </>
+                        )}
                       {task.approvalStatus === 'approved' && (
                         <>
                           <span aria-hidden="true">·</span>
@@ -278,38 +316,116 @@ export const TaskTable: React.FC<TaskTableProps> = ({
                         </>
                       )}
                     </div>
+                    {(task.requesterName || task.requesterTeam || task.submittedResponseSummary) && (
+                      <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                        {(task.requesterName || task.requesterTeam) && (
+                          <span>
+                            From: <strong className="text-slate-700 dark:text-slate-300">{task.requesterName || 'Requester'}</strong>
+                            {task.requesterTeam ? ` (${task.requesterTeam})` : ''}
+                          </span>
+                        )}
+                        {task.submittedResponseSummary && (
+                          <button
+                            type="button"
+                            onClick={() => setDetailsTask(task)}
+                            className="inline-flex items-center gap-1 font-medium text-slate-700 dark:text-yellow-300 hover:underline cursor-pointer"
+                          >
+                            <FileText className="w-3 h-3" />
+                            <span>View Form Details</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </td>
 
                   <td className="py-2.5 px-3 align-top whitespace-nowrap">
-                    {(() => {
-                      const targetId = task.assigneeId || task.intendedAssigneeId;
-                      const targetStoredName =
-                        task.assigneeName || task.intendedAssigneeName;
-                      const displayResourceName = resolveHistoricalMemberName(
-                        targetId,
-                        targetStoredName,
-                        memberPool
-                      );
-                      const isPendingOrUnassigned =
-                        !task.assigneeId && Boolean(task.intendedAssigneeName);
-                      return (
+                    {isUnassigned ? (
+                      <div className="space-y-1.5">
                         <div className="flex items-center gap-2">
-                          <span className="w-6 h-6 rounded bg-yellow-100 dark:bg-yellow-400/20 border border-yellow-300/70 dark:border-yellow-500/30 text-slate-900 dark:text-yellow-300 text-[11px] font-semibold flex items-center justify-center shrink-0">
-                            {getInitials(displayResourceName)}
+                          <span className="w-6 h-6 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300/70 dark:border-amber-700/50 text-amber-700 dark:text-amber-300 text-[11px] font-semibold flex items-center justify-center shrink-0">
+                            ?
                           </span>
-                          <div className="min-w-0">
-                            <span className="text-slate-800 dark:text-slate-200 font-medium">
-                              {displayResourceName}
-                            </span>
-                            {isPendingOrUnassigned && (
-                              <span className="ml-1 text-[11px] text-slate-400 dark:text-slate-500">
-                                (Intended)
-                              </span>
-                            )}
-                          </div>
+                          <span className="text-xs font-medium text-amber-700 dark:text-amber-300">
+                            Unassigned
+                          </span>
                         </div>
-                      );
-                    })()}
+                        {!readOnly && isAdmin && onAssignUnassignedTask && members.length > 0 && (
+                          <select
+                            value=""
+                            disabled={busyTaskId === task.id}
+                            onChange={async (e) => {
+                              const nextId = e.target.value;
+                              if (!nextId) return;
+                              setBusyTaskId(task.id);
+                              try {
+                                await onAssignUnassignedTask(task, nextId);
+                              } finally {
+                                setBusyTaskId(null);
+                              }
+                            }}
+                            aria-label={`Assign ${task.title} to team member`}
+                            className="px-2 py-1 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md text-slate-800 dark:text-slate-200 focus:border-yellow-500 focus:outline-none cursor-pointer disabled:opacity-50"
+                          >
+                            <option value="">
+                              {busyTaskId === task.id ? 'Assigning...' : 'Assign to...'}
+                            </option>
+                            {members.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.name}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        {!readOnly && !isAdmin && onSelfAssignTask && (
+                          <button
+                            type="button"
+                            disabled={busyTaskId === task.id}
+                            onClick={async () => {
+                              setBusyTaskId(task.id);
+                              try {
+                                await onSelfAssignTask(task);
+                              } finally {
+                                setBusyTaskId(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-950 bg-yellow-400 hover:bg-yellow-300 rounded-md transition-colors disabled:opacity-50 cursor-pointer"
+                          >
+                            <UserPlus className="w-3 h-3" />
+                            <span>{busyTaskId === task.id ? 'Claiming...' : 'Self-Assign'}</span>
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      (() => {
+                        const targetId = task.assigneeId || task.intendedAssigneeId;
+                        const targetStoredName =
+                          task.assigneeName || task.intendedAssigneeName;
+                        const displayResourceName = resolveHistoricalMemberName(
+                          targetId,
+                          targetStoredName,
+                          memberPool
+                        );
+                        const isPendingOrUnassigned =
+                          !task.assigneeId && Boolean(task.intendedAssigneeName);
+                        return (
+                          <div className="flex items-center gap-2">
+                            <span className="w-6 h-6 rounded bg-yellow-100 dark:bg-yellow-400/20 border border-yellow-300/70 dark:border-yellow-500/30 text-slate-900 dark:text-yellow-300 text-[11px] font-semibold flex items-center justify-center shrink-0">
+                              {getInitials(displayResourceName)}
+                            </span>
+                            <div className="min-w-0">
+                              <span className="text-slate-800 dark:text-slate-200 font-medium">
+                                {displayResourceName}
+                              </span>
+                              {isPendingOrUnassigned && (
+                                <span className="ml-1 text-[11px] text-slate-400 dark:text-slate-500">
+                                  (Intended)
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()
+                    )}
                   </td>
 
                   <td className="py-2.5 px-3 align-top whitespace-nowrap">
@@ -547,6 +663,111 @@ export const TaskTable: React.FC<TaskTableProps> = ({
               <span>Next</span>
               <ChevronRight className="w-3.5 h-3.5" />
             </button>
+          </div>
+        </div>
+      )}
+      {detailsTask && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-[1px]">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-lg overflow-hidden shadow-xl max-h-[88vh] flex flex-col">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                  <span className="font-mono font-semibold">{detailsTask.taskCode}</span>
+                  {detailsTask.externalTicketId && (
+                    <>
+                      <span>·</span>
+                      <span className="font-mono">{detailsTask.externalTicketId}</span>
+                    </>
+                  )}
+                </div>
+                <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {detailsTask.title}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailsTask(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded cursor-pointer"
+                aria-label="Close submission details"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs overflow-y-auto">
+              <div className="grid grid-cols-2 gap-3 p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div>
+                  <div className="text-slate-500 dark:text-slate-400">Submitted By</div>
+                  <div className="font-medium text-slate-900 dark:text-slate-100 mt-0.5">
+                    {detailsTask.requesterName || detailsTask.requestedByName || 'Requester'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500 dark:text-slate-400">Requesting Team</div>
+                  <div className="font-medium text-slate-900 dark:text-slate-100 mt-0.5">
+                    {detailsTask.requesterTeam || 'Hoora Team'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500 dark:text-slate-400">Submitted On</div>
+                  <div className="font-medium text-slate-900 dark:text-slate-100 mt-0.5 tabular-nums">
+                    {formatTimestamp(detailsTask.submittedAtMs || detailsTask.createdAtMs)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500 dark:text-slate-400">Source Channel</div>
+                  <div className="font-medium text-slate-900 dark:text-slate-100 mt-0.5">
+                    {EXTERNAL_SOURCE_META[detailsTask.externalSource]?.label || 'External Form'}
+                  </div>
+                </div>
+              </div>
+
+              {detailsTask.description && (
+                <div>
+                  <div className="font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Description
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 whitespace-pre-wrap">
+                    {detailsTask.description}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <div className="font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Preserved Form Response Details
+                </div>
+                <pre className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[11px] text-slate-700 dark:text-slate-300 whitespace-pre-wrap break-words">
+                  {detailsTask.submittedResponseSummary}
+                </pre>
+              </div>
+            </div>
+
+            <div className="px-5 py-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
+              {(() => {
+                const safeUrl = getSafeHttpUrl(detailsTask.externalUrl);
+                return safeUrl ? (
+                  <a
+                    href={safeUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-yellow-300 hover:underline"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open Source Form</span>
+                  </a>
+                ) : (
+                  <span />
+                );
+              })()}
+              <button
+                type="button"
+                onClick={() => setDetailsTask(null)}
+                className="px-4 py-1.5 text-xs font-semibold text-slate-950 bg-yellow-400 hover:bg-yellow-300 rounded-md cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
           </div>
         </div>
       )}

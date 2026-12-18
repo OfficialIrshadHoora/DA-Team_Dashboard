@@ -11,6 +11,7 @@ import {
 import {
   getOperationalMembers,
   isOperationalResourceMember,
+  isUnassignedIncomingTask,
   normalizeTaskPriority,
   TASK_TYPE_META,
   TASK_TYPE_ORDER,
@@ -29,7 +30,7 @@ interface TaskModalProps {
     tatLabel: string;
     externalTicketId?: string;
     externalUrl?: string;
-    externalSource?: 'none' | 'google_sheets' | 'hoora_launchpad';
+    externalSource?: 'none' | 'microsoft_forms' | 'google_sheets' | 'hoora_launchpad';
   } | null;
   members: TeamMember[];
   isAdmin: boolean;
@@ -48,7 +49,7 @@ interface TaskModalProps {
     updateNote: string;
     externalTicketId?: string;
     externalUrl?: string;
-    externalSource?: 'none' | 'google_sheets' | 'hoora_launchpad';
+    externalSource?: 'none' | 'microsoft_forms' | 'google_sheets' | 'hoora_launchpad';
   }) => Promise<void>;
 }
 
@@ -129,7 +130,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setTaskType(editingTask.taskType);
       setSource(editingTask.source);
       setPriority(normalizeTaskPriority(editingTask.priority));
-      setStatus(editingTask.status);
+      setStatus(
+        isAdmin && isUnassignedIncomingTask(editingTask)
+          ? 'allotted'
+          : editingTask.status
+      );
       const rawAssignee = editingTask.assigneeId || editingTask.intendedAssigneeId;
       const validAssignee = eligibleMembers.some((m) => m.id === rawAssignee)
         ? rawAssignee

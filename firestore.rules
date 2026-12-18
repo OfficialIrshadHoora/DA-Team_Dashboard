@@ -182,7 +182,8 @@ service cloud.firestore {
         'priority', 'approvalStatus', 'intendedAssigneeId', 'intendedAssigneeName',
         'requestedByUid', 'requestedByMemberId', 'requestedByName', 'requestedByRole',
         'submittedAtMs', 'reviewedByUid', 'reviewedByName', 'reviewedAtMs', 'rejectionReason',
-        'externalSource', 'externalTicketId', 'externalUrl'
+        'externalSource', 'externalTicketId', 'externalUrl',
+        'requesterName', 'requesterTeam', 'submittedResponseSummary'
       ]) &&
       data.workspaceId == 'hoora-tech' &&
       data.taskCode is string && data.taskCode.size() >= 1 && data.taskCode.size() <= 32 &&
@@ -195,6 +196,7 @@ service cloud.firestore {
       data.assigneeName is string && data.assigneeName.size() <= 100 &&
       (
         (data.status in ['pending_approval', 'rejected'] && data.assigneeId == '' && data.assigneeName == '') ||
+        (data.status == 'pending' && data.assigneeId == '' && data.assigneeName == '' && (!('approvalStatus' in data) || data.approvalStatus == 'not_required')) ||
         (data.status in ['approved', 'allotted', 'in_progress', 'pending', 'completed'] && data.assigneeId.size() >= 1 && data.assigneeName.size() >= 1) ||
         data.status == 'cancelled'
       ) &&
@@ -221,9 +223,12 @@ service cloud.firestore {
       (!('reviewedByName' in data) || (data.reviewedByName is string && data.reviewedByName.size() <= 100)) &&
       (!('reviewedAtMs' in data) || (data.reviewedAtMs is number && data.reviewedAtMs >= 0)) &&
       (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() <= 500)) &&
-      (!('externalSource' in data) || data.externalSource in ['none', 'google_sheets', 'hoora_launchpad']) &&
+      (!('externalSource' in data) || data.externalSource in ['none', 'microsoft_forms', 'hoora_launchpad', 'google_sheets']) &&
       (!('externalTicketId' in data) || (data.externalTicketId is string && data.externalTicketId.size() <= 128)) &&
-      (!('externalUrl' in data) || (data.externalUrl is string && data.externalUrl.size() <= 500));
+      (!('externalUrl' in data) || (data.externalUrl is string && data.externalUrl.size() <= 500)) &&
+      (!('requesterName' in data) || (data.requesterName is string && data.requesterName.size() <= 100)) &&
+      (!('requesterTeam' in data) || (data.requesterTeam is string && data.requesterTeam.size() <= 100)) &&
+      (!('submittedResponseSummary' in data) || (data.submittedResponseSummary is string && data.submittedResponseSummary.size() <= 4000));
     }
 
     function isValidAuditLog(data) {
@@ -302,7 +307,7 @@ service cloud.firestore {
       ]) &&
       data.workspaceId == 'hoora-tech' &&
       data.externalTicketId is string && data.externalTicketId.size() >= 1 && data.externalTicketId.size() <= 128 &&
-      data.sourceSystem in ['hoora_launchpad', 'google_sheets'] &&
+      data.sourceSystem in ['hoora_launchpad', 'microsoft_forms', 'google_sheets'] &&
       data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
       data.description is string && data.description.size() <= 1000 &&
       data.requesterName is string && data.requesterName.size() >= 1 && data.requesterName.size() <= 100 &&
@@ -352,8 +357,8 @@ service cloud.firestore {
         'retryCount', 'actorUid', 'actorName', 'createdAtMs', 'createdAt', 'updatedAt'
       ]) &&
       data.workspaceId == 'hoora-tech' &&
-      data.sourceSystem in ['hoora_launchpad', 'google_sheets'] &&
-      data.direction in ['inbound_webhook', 'sheet_import', 'sheet_export'] &&
+      data.sourceSystem in ['hoora_launchpad', 'microsoft_forms', 'google_sheets'] &&
+      data.direction in ['inbound_webhook', 'forms_sync', 'sheet_import', 'sheet_export'] &&
       data.status in ['success', 'partial', 'failed'] &&
       data.processedCount is number && data.processedCount >= 0 &&
       data.duplicateCount is number && data.duplicateCount >= 0 &&
@@ -653,6 +658,7 @@ service cloud.firestore {
           (
             isAdmin() && (
               (incoming().status == 'pending_approval' && isExistingOperationalAssignee(incoming().intendedAssigneeId)) ||
+              (incoming().status == 'pending' && incoming().assigneeId == '' && incoming().assigneeName == '' && (!('approvalStatus' in incoming()) || incoming().approvalStatus == 'not_required')) ||
               isOperationalAssignee(incoming().assigneeId)
             )
           ) || (
@@ -731,6 +737,19 @@ service cloud.firestore {
                 ])
               )
             )
+          ) || (
+            // Operational member atomically self-assigns an unassigned incoming request (prevents double-claim)
+            existing().assigneeId == '' &&
+            (!('intendedAssigneeId' in existing()) || existing().intendedAssigneeId == '') &&
+            existing().status == 'pending' &&
+            (!('approvalStatus' in existing()) || existing().approvalStatus == 'not_required') &&
+            incoming().assigneeId == myMemberId() &&
+            incoming().intendedAssigneeId == myMemberId() &&
+            isOperationalAssignee(incoming().assigneeId) &&
+            incoming().status == 'in_progress' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'assigneeId', 'assigneeName', 'intendedAssigneeId', 'intendedAssigneeName', 'status', 'updatedAt'
+            ])
           )
         );
 
@@ -752,7 +771,8 @@ service cloud.firestore {
         incoming().actorUid == request.auth.uid &&
         incoming().createdAt == request.time && (
           isAdmin() ||
-          incoming().action in ['created_direct', 'submitted_for_approval', 'status_changed', 'task_completed', 'deadline_changed', 'cancelled']
+          incoming().action in ['created_direct', 'submitted_for_approval', 'status_changed', 'task_completed', 'deadline_changed', 'cancelled'] ||
+          (incoming().action == 'reassigned' && incoming().intendedAssigneeId == myMemberId())
         );
       allow update: if false;
       allow delete: if isValidId(logId) && isAdmin();
