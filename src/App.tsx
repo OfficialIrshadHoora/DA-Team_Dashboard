@@ -51,6 +51,7 @@ import {
   createInvitation,
   createTaskDoc,
   createUnassignedTaskFromExternal,
+  deleteAuditHistoryLogs,
   deleteTaskDoc,
   ensureAdminSetup,
   fetchClaimedInvitationForUid,
@@ -60,6 +61,7 @@ import {
   getEffectiveRole,
   isUserAdmin,
   isUserReadOnlyViewer,
+  isUserSuperAdmin,
   markAllNotificationsRead,
   markNotificationRead,
   migrateUrgentPrioritiesToHigh,
@@ -89,6 +91,7 @@ import {
   updateTeamMemberRole,
 } from './services/hooraService';
 import {
+  MS_FORMS_OFFICIAL_URL,
   normalizeLaunchpadWebhookPayload,
   normalizeMicrosoftFormsPayload,
 } from './services/integrationService';
@@ -113,6 +116,7 @@ import {
 import {
   computeStageCounts,
   DEFAULT_WORKSPACE_SETTINGS,
+  EXTERNAL_SOURCE_META,
   getManagementMemberIds,
   getOperationalMembers,
   getTaskStage,
@@ -191,7 +195,9 @@ export default function App() {
   const [activeView, setActiveView] = useState<WorkspaceView>('tasks');
   const [selectedMemberId, setSelectedMemberId] = useState<string>('all');
   const [selectedType, setSelectedType] = useState<'all' | TaskType>('all');
-  const [sourceFilter, setSourceFilter] = useState<'all' | TaskSource>('all');
+  const [sourceFilter, setSourceFilter] = useState<
+    'all' | TaskSource | 'ext:microsoft_forms' | 'ext:hoora_launchpad'
+  >('all');
   const [priorityFilter, setPriorityFilter] = useState<'all' | TaskPriority>('all');
   const [stageFilter, setStageFilter] = useState<TaskStageKey>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -385,6 +391,7 @@ export default function App() {
   }, [authReady, user, invitationRequired, activeInvitation?.token, activeInvitation?.status]);
 
   const adminUser = isUserAdmin(user, userLink);
+  const superAdminUser = isUserSuperAdmin(user, userLink);
   const isReadOnlyViewer = isUserReadOnlyViewer(user, userLink);
   const canViewAll = adminUser || isReadOnlyViewer;
   const effectiveRole = getEffectiveRole(user, userLink);
@@ -592,6 +599,8 @@ export default function App() {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (!resp.ok || cancelled) return;
+        const ct = resp.headers.get('content-type') || '';
+        if (!ct.includes('application/json')) return;
         const data = (await resp.json()) as IntegrationStatusSummary;
         setIntegrationStatus(data);
       } catch {
@@ -730,6 +739,7 @@ export default function App() {
     };
 
     const syncPendingAndConnectStream = async () => {
+      let nextDelayMs = 5000;
       try {
         const token = await user.getIdToken();
         if (cancelled) return;
@@ -739,7 +749,8 @@ export default function App() {
         const pendingResp = await fetch('/api/webhooks/pending', {
           headers: { Authorization: `Bearer ${token}` },
         });
-        if (pendingResp.ok && !cancelled) {
+        const pendingCt = pendingResp.headers.get('content-type') || '';
+        if (pendingResp.ok && pendingCt.includes('application/json') && !cancelled) {
           const data = (await pendingResp.json()) as {
             items?: Array<Parameters<typeof ingestItem>[0]>;
           };
@@ -761,45 +772,50 @@ export default function App() {
           headers: { Authorization: `Bearer ${token}` },
           signal: streamController.signal,
         });
-        if (!streamResp.ok || !streamResp.body) {
-          throw new Error('Webhook stream unavailable');
-        }
+        const streamCt = streamResp.headers.get('content-type') || '';
+        if (
+          !streamResp.ok ||
+          !streamResp.body ||
+          !streamCt.includes('text/event-stream')
+        ) {
+          nextDelayMs = 10000;
+        } else {
+          const reader = streamResp.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
 
-        const reader = streamResp.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
+          while (!cancelled) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const frames = buffer.split('\n\n');
+            buffer = frames.pop() || '';
 
-        while (!cancelled) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split('\n\n');
-          buffer = frames.pop() || '';
-
-          for (const frame of frames) {
-            const lines = frame.split('\n');
-            let eventName = '';
-            const dataLines: string[] = [];
-            for (const line of lines) {
-              if (line.startsWith('event:')) {
-                eventName = line.slice(6).trim();
-              } else if (line.startsWith('data:')) {
-                dataLines.push(line.slice(5).trim());
-              }
-            }
-            if (eventName === 'webhook_submission' && dataLines.length > 0) {
-              try {
-                const payload = JSON.parse(dataLines.join('\n')) as Parameters<
-                  typeof ingestItem
-                >[0];
-                const freshToken = await user.getIdToken();
-                const ok = await ingestItem(payload);
-                if (ok) {
-                  await ackIds(freshToken, [payload.externalTicketId]);
-                  await refreshStatus(freshToken);
+            for (const frame of frames) {
+              const lines = frame.split('\n');
+              let eventName = '';
+              const dataLines: string[] = [];
+              for (const line of lines) {
+                if (line.startsWith('event:')) {
+                  eventName = line.slice(6).trim();
+                } else if (line.startsWith('data:')) {
+                  dataLines.push(line.slice(5).trim());
                 }
-              } catch {
-                // Ignore malformed SSE event payload
+              }
+              if (eventName === 'webhook_submission' && dataLines.length > 0) {
+                try {
+                  const payload = JSON.parse(dataLines.join('\n')) as Parameters<
+                    typeof ingestItem
+                  >[0];
+                  const freshToken = await user.getIdToken();
+                  const ok = await ingestItem(payload);
+                  if (ok) {
+                    await ackIds(freshToken, [payload.externalTicketId]);
+                    await refreshStatus(freshToken);
+                  }
+                } catch {
+                  // Ignore malformed SSE event payload
+                }
               }
             }
           }
@@ -811,7 +827,7 @@ export default function App() {
       if (!cancelled) {
         reconnectTimer = window.setTimeout(() => {
           void syncPendingAndConnectStream();
-        }, 5000);
+        }, nextDelayMs);
       }
     };
 
@@ -918,7 +934,15 @@ export default function App() {
     const q = searchQuery.trim().toLowerCase();
 
     const list = visibleTasksPool.filter((t) => {
-      if (sourceFilter !== 'all' && t.source !== sourceFilter) return false;
+      if (sourceFilter !== 'all') {
+        if (sourceFilter === 'ext:microsoft_forms') {
+          if (t.externalSource !== 'microsoft_forms') return false;
+        } else if (sourceFilter === 'ext:hoora_launchpad') {
+          if (t.externalSource !== 'hoora_launchpad') return false;
+        } else if (t.source !== sourceFilter) {
+          return false;
+        }
+      }
       if (priorityFilter !== 'all' && t.priority !== priorityFilter) return false;
       if (stageFilter !== 'all' && getTaskStage(t, nowMs) !== stageFilter) {
         return false;
@@ -935,6 +959,10 @@ export default function App() {
         t.intendedAssigneeName,
         enrichedMembers
       );
+      const externalLabel =
+        t.externalSource !== 'none'
+          ? EXTERNAL_SOURCE_META[t.externalSource]?.label || ''
+          : '';
       return (
         t.title.toLowerCase().includes(q) ||
         t.taskCode.toLowerCase().includes(q) ||
@@ -944,7 +972,8 @@ export default function App() {
         t.description.toLowerCase().includes(q) ||
         (t.requesterName || '').toLowerCase().includes(q) ||
         (t.requesterTeam || '').toLowerCase().includes(q) ||
-        (t.externalTicketId || '').toLowerCase().includes(q)
+        (t.externalTicketId || '').toLowerCase().includes(q) ||
+        externalLabel.toLowerCase().includes(q)
       );
     });
     return sortTasks(list, nowMs);
@@ -1143,13 +1172,19 @@ export default function App() {
             description: data.description,
             taskType: data.taskType,
             priority: data.priority,
-            ...(adminUser
+          ...(adminUser
               ? {
                   source: data.source,
                   assigneeId: assignee.id,
                   assigneeName: assignee.name,
                   intendedAssigneeId: assignee.id,
                   intendedAssigneeName: assignee.name,
+                  ...(data.externalSource !== undefined
+                    ? { externalSource: data.externalSource }
+                    : {}),
+                  ...(data.externalTicketId !== undefined
+                    ? { externalTicketId: data.externalTicketId }
+                    : {}),
                 }
               : {}),
             status: data.status,
@@ -1193,7 +1228,11 @@ export default function App() {
           updateNote: data.updateNote,
           externalSource: data.externalSource,
           externalTicketId: data.externalTicketId,
-          externalUrl: data.externalUrl,
+          externalUrl:
+            data.externalUrl ||
+            (data.externalSource === 'microsoft_forms'
+              ? MS_FORMS_OFFICIAL_URL
+              : undefined),
         });
 
         if (convertingRequest) {
@@ -1253,98 +1292,6 @@ export default function App() {
     } catch (err) {
       showError(err, 'Unable to self-assign request.');
     }
-  };
-
-  const handleCreateTaskFromMicrosoftForm = async (
-    rawJson: string
-  ): Promise<
-    { ok: true; externalTicketId: string; deduplicated: boolean } | { ok: false; error: string }
-  > => {
-    if (isReadOnlyViewer || !user) {
-      return { ok: false, error: 'Read-only accounts cannot sync form requests.' };
-    }
-    const parsed = normalizeMicrosoftFormsPayload(rawJson, tasks);
-    if (!parsed.ok) {
-      const errMsg = 'error' in parsed ? parsed.error : 'Invalid Microsoft Forms payload.';
-      await recordSyncLog({
-        sourceSystem: 'microsoft_forms',
-        direction: 'forms_sync',
-        status: 'failed',
-        processedCount: 0,
-        duplicateCount: 0,
-        errorMessage: errMsg,
-        payloadSnapshot: rawJson,
-        actorUid: user.uid,
-        actorName: currentMember.name,
-      });
-      return { ok: false, error: errMsg };
-    }
-
-    if (parsed.duplicateReason) {
-      await recordSyncLog({
-        sourceSystem: 'microsoft_forms',
-        direction: 'forms_sync',
-        status: 'partial',
-        processedCount: 0,
-        duplicateCount: 1,
-        errorMessage: parsed.duplicateReason,
-        payloadSnapshot: rawJson,
-        actorUid: user.uid,
-        actorName: currentMember.name,
-      });
-      return {
-        ok: true,
-        externalTicketId: parsed.task.externalTicketId,
-        deduplicated: true,
-      };
-    }
-
-    const res = await createUnassignedTaskFromExternal({
-      taskCode: nextTaskCode(),
-      externalTicketId: parsed.task.externalTicketId,
-      externalSource: 'microsoft_forms',
-      title: parsed.task.title,
-      description: parsed.task.description,
-      taskType: parsed.task.taskType,
-      priority: parsed.task.priority,
-      tatLabel: parsed.task.tatLabel,
-      tatDeadlineMs: parsed.task.tatDeadlineMs,
-      submittedAtMs: parsed.task.submittedAtMs,
-      externalUrl: parsed.task.externalUrl,
-      requesterName: parsed.task.requesterName,
-      requesterTeam: parsed.task.requesterTeam,
-      submittedResponseSummary: parsed.task.submittedResponseSummary,
-      actorUid: user.uid,
-      actorMemberId: currentMember.id,
-      actorName: currentMember.name,
-      actorRole: effectiveRole,
-    });
-
-    await recordSyncLog({
-      sourceSystem: 'microsoft_forms',
-      direction: 'forms_sync',
-      status: res.deduplicated ? 'partial' : 'success',
-      processedCount: res.deduplicated ? 0 : 1,
-      duplicateCount: res.deduplicated ? 1 : 0,
-      errorMessage: res.deduplicated
-        ? `Deduplicated existing submission ${parsed.task.externalTicketId}`
-        : '',
-      payloadSnapshot: rawJson,
-      actorUid: user.uid,
-      actorName: currentMember.name,
-    });
-
-    if (!res.deduplicated) {
-      showNotice(
-        `Synced Microsoft Forms request (${parsed.task.externalTicketId}) to All Tasks.`
-      );
-    }
-
-    return {
-      ok: true,
-      externalTicketId: parsed.task.externalTicketId,
-      deduplicated: res.deduplicated,
-    };
   };
 
   if (!authReady || !user || invitationRequired || !userLink) {
@@ -1636,12 +1583,20 @@ export default function App() {
                   <select
                     value={sourceFilter}
                     onChange={(e) =>
-                      setSourceFilter(e.target.value as 'all' | TaskSource)
+                      setSourceFilter(
+                        e.target.value as
+                          | 'all'
+                          | TaskSource
+                          | 'ext:microsoft_forms'
+                          | 'ext:hoora_launchpad'
+                      )
                     }
                     aria-label="Filter by task source"
                     className="px-2.5 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md text-slate-700 dark:text-slate-200 focus:border-yellow-500 focus:outline-none"
                   >
                     <option value="all">All Sources</option>
+                    <option value="ext:microsoft_forms">Microsoft Form</option>
+                    <option value="ext:hoora_launchpad">Hoora Launchpad</option>
                     <option value="allotted">Allotted by Admin</option>
                     <option value="direct_team">Direct from Other Team</option>
                     <option value="self_initiative">Self Initiative</option>
@@ -1827,7 +1782,14 @@ export default function App() {
                 }
                 return res;
               }}
-              onCreateTaskFromMicrosoftForm={handleCreateTaskFromMicrosoftForm}
+              onViewMsFormsInAllTasks={() => {
+                setSelectedMemberId('all');
+                setSelectedType('all');
+                setPriorityFilter('all');
+                setStageFilter('all');
+                setSourceFilter('ext:microsoft_forms');
+                setActiveView('tasks');
+              }}
               onConvertRequestToTask={(req) => {
                 if (isReadOnlyViewer) return;
                 setEditingTask(null);
@@ -1995,23 +1957,48 @@ export default function App() {
               logs={auditLogs}
               members={enrichedMembers}
               isAdmin={adminUser}
-              onClearHistory={async () => {
-                try {
-                  await clearAllAuditHistory();
-                  showNotice('Cleared all activity history records.');
-                } catch (err) {
-                  showError(err, 'Unable to clear activity history.');
-                }
-              }}
-              onResetWorkspace={async () => {
-                try {
-                  await resetWorkspaceFresh();
-                  setSelectedMemberId('all');
-                  showNotice('Workspace cleared for a fresh start.');
-                } catch (err) {
-                  showError(err, 'Unable to reset workspace.');
-                }
-              }}
+              isSuperAdmin={superAdminUser}
+              onDeleteLogs={
+                superAdminUser
+                  ? async (logIds) => {
+                      try {
+                        const count = await deleteAuditHistoryLogs(logIds);
+                        showNotice(
+                          count === 1
+                            ? 'Deleted 1 activity history record.'
+                            : `Deleted ${count} selected activity history records.`
+                        );
+                      } catch (err) {
+                        showError(err, 'Unable to delete selected activity records.');
+                      }
+                    }
+                  : undefined
+              }
+              onClearHistory={
+                superAdminUser
+                  ? async () => {
+                      try {
+                        await clearAllAuditHistory();
+                        showNotice('Cleared all activity history records.');
+                      } catch (err) {
+                        showError(err, 'Unable to clear activity history.');
+                      }
+                    }
+                  : undefined
+              }
+              onResetWorkspace={
+                superAdminUser
+                  ? async () => {
+                      try {
+                        await resetWorkspaceFresh();
+                        setSelectedMemberId('all');
+                        showNotice('Workspace cleared for a fresh start.');
+                      } catch (err) {
+                        showError(err, 'Unable to reset workspace.');
+                      }
+                    }
+                  : undefined
+              }
             />
           )}
 

@@ -425,7 +425,7 @@ export const TeamModal: React.FC<TeamModalProps> = ({
                           {m.name}
                         </div>
                         <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                          {isSuperAdmin ? 'Super Admin' : m.designation}
+                          {m.designation}
                           {!isSuperAdmin && m.email && !isSuperAdminEmail(m.email)
                             ? ` · ${m.email}`
                             : ''}

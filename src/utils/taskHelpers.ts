@@ -37,7 +37,7 @@ export const SUPER_ADMIN_AUTH_EMAILS = [
   'irshad.hoora@gmail.com',
   'md.irshad@hoora.me',
 ] as const;
-export const SUPER_ADMIN_DESIGNATION = 'Super Admin';
+export const SUPER_ADMIN_DESIGNATION = 'Lead Data Analyst';
 
 export function isSuperAdminEmail(email?: string | null): boolean {
   const clean = (email || '').trim().toLowerCase();
@@ -106,14 +106,12 @@ export function isReadOnlyRole(role?: UserRole | null): boolean {
   return role === 'manager' || role === 'director';
 }
 
-export function isNonOperationalRole(role?: UserRole | null, memberId?: string): boolean {
-  if (role === 'manager' || role === 'director') return true;
-  return role === 'admin' && memberId === PRIMARY_ADMIN_MEMBER_ID;
+export function isNonOperationalRole(role?: UserRole | null, _memberId?: string): boolean {
+  return role === 'manager' || role === 'director';
 }
 
-export function isOperationalResourceRole(role?: UserRole | null, memberId?: string): boolean {
-  if (role === 'resource' || role === 'supervisor') return true;
-  return role === 'admin' && memberId !== PRIMARY_ADMIN_MEMBER_ID;
+export function isOperationalResourceRole(role?: UserRole | null, _memberId?: string): boolean {
+  return role === 'admin' || role === 'resource' || role === 'supervisor';
 }
 
 export function isOperationalResourceMember(member: TeamMember): boolean {
@@ -244,8 +242,8 @@ export const EXTERNAL_SOURCE_META: Record<
 > = {
   none: { label: 'Manual Entry', shortLabel: '' },
   microsoft_forms: {
-    label: 'Analytics & Data Request Form – Hoora (Microsoft Forms)',
-    shortLabel: 'Microsoft Forms',
+    label: 'Analytics & Data Request Form – Hoora (Microsoft Form)',
+    shortLabel: 'Microsoft Form',
   },
   hoora_launchpad: {
     label: 'Hoora Launchpad Queue',

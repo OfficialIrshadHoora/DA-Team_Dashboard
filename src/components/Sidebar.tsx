@@ -392,9 +392,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   className="ml-2.5 pl-2 border-l border-slate-200 dark:border-slate-800 space-y-0.5 py-0.5"
                 >
                   {joinedActiveMembers.map((m) => {
-                    const roleSubtitle = isSuperAdminRecord(m)
-                      ? 'Super Admin'
-                      : m.designation || ROLE_META[m.role]?.label || 'Resource';
+                    const roleSubtitle =
+                      m.designation ||
+                      (isSuperAdminRecord(m)
+                        ? 'Super Admin'
+                        : ROLE_META[m.role]?.label || 'Resource');
                     return (
                       <div
                         key={m.id}
@@ -425,10 +427,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       key={m.id}
                       type="button"
                       title={
-                        isSuperAdminRecord(m)
-                          ? `${m.name} · Super Admin`
-                          : m.designation
-                            ? `${m.name} · ${m.designation}`
+                        m.designation
+                          ? isSuperAdminRecord(m)
+                            ? `${m.name} · ${m.designation} (Super Admin)`
+                            : `${m.name} · ${m.designation}`
+                          : isSuperAdminRecord(m)
+                            ? `${m.name} · Super Admin`
                             : m.name
                       }
                       onClick={() => {

@@ -1,3 +1,4 @@
+import * as XLSX from 'xlsx';
 import {
   IncomingAnalyticsRequest,
   TaskItem,
@@ -220,6 +221,97 @@ export function normalizeLaunchpadWebhookPayload(
   };
 }
 
+function normalizeHeaderKey(key: string): string {
+  return key.toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+function formatCellValue(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (value instanceof Date && !Number.isNaN(value.getTime())) {
+    return value.toISOString();
+  }
+  return String(value).trim();
+}
+
+function pickFormField(
+  body: Record<string, unknown>,
+  aliases: string[]
+): string {
+  const normalizedAliases = aliases.map(normalizeHeaderKey);
+  const topEntries = Object.entries(body);
+  for (const alias of normalizedAliases) {
+    for (const [k, v] of topEntries) {
+      if (v != null && (typeof v !== 'object' || v instanceof Date)) {
+        const nk = normalizeHeaderKey(k);
+        if (nk === alias || (alias.length >= 4 && nk.includes(alias))) {
+          const s = formatCellValue(v);
+          if (s) return s;
+        }
+      }
+    }
+  }
+  const answers = body.answers;
+  if (Array.isArray(answers)) {
+    for (const alias of normalizedAliases) {
+      for (const entry of answers) {
+        if (entry && typeof entry === 'object') {
+          const rec = entry as Record<string, unknown>;
+          const q = normalizeHeaderKey(String(rec.question || rec.label || ''));
+          const a = formatCellValue(rec.answer ?? rec.value);
+          if (q && a && (q === alias || q.includes(alias))) return a;
+        }
+      }
+    }
+  } else if (answers && typeof answers === 'object') {
+    const ansEntries = Object.entries(answers as Record<string, unknown>);
+    for (const alias of normalizedAliases) {
+      for (const [k, v] of ansEntries) {
+        const nk = normalizeHeaderKey(k);
+        if (
+          v != null &&
+          (typeof v !== 'object' || v instanceof Date) &&
+          (nk === alias || nk.includes(alias))
+        ) {
+          const s = formatCellValue(v);
+          if (s) return s;
+        }
+      }
+    }
+  }
+  return '';
+}
+
+function parseTimestampValue(raw: unknown): number | null {
+  if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
+    return raw.getTime();
+  }
+  if (typeof raw === 'number' && raw > 25569 && raw < 100000) {
+    // Excel serial date
+    return Math.round((raw - 25569) * 86400 * 1000);
+  }
+  const str = String(raw || '').trim();
+  if (!str) return null;
+  const asNum = Number(str);
+  if (!Number.isNaN(asNum) && asNum > 25569 && asNum < 100000) {
+    return Math.round((asNum - 25569) * 86400 * 1000);
+  }
+  const parsed = Date.parse(str);
+  return !Number.isNaN(parsed) && parsed > 0 ? parsed : null;
+}
+
+function shortStableHash(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i += 1) {
+    const c = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  const a = (h1 >>> 0).toString(16).padStart(8, '0').toUpperCase();
+  const b = (h2 >>> 0).toString(16).padStart(4, '0').toUpperCase().slice(0, 4);
+  return `${a}${b}`;
+}
+
 function buildFormattedFormSummary(
   parsed: Record<string, unknown>,
   meta: {
@@ -245,21 +337,21 @@ function buildFormattedFormSummary(
       if (entry && typeof entry === 'object') {
         const rec = entry as Record<string, unknown>;
         const q = String(rec.question || rec.label || `Question ${idx + 1}`).trim();
-        const a = String(rec.answer || rec.value || '').trim();
+        const a = formatCellValue(rec.answer ?? rec.value);
         if (q && a) lines.push(`${q}: ${a}`);
       }
     });
   } else if (answers && typeof answers === 'object') {
     Object.entries(answers as Record<string, unknown>).forEach(([k, v]) => {
-      const val = String(v ?? '').trim();
+      const val = formatCellValue(v);
       if (val) lines.push(`${k}: ${val}`);
     });
   }
 
   Object.entries(parsed).forEach(([k, v]) => {
     if (k === 'answers' || k === 'responses' || k === 'secret' || v == null) return;
-    if (typeof v === 'object') return;
-    const val = String(v).trim();
+    if (typeof v === 'object' && !(v instanceof Date)) return;
+    const val = formatCellValue(v);
     if (!val) return;
     if (!lines.some((l) => l.toLowerCase().startsWith(`${k.toLowerCase()}:`))) {
       lines.push(`${k}: ${val}`);
@@ -295,37 +387,128 @@ export function normalizeMicrosoftFormsPayload(
     parsed = rawJsonOrObj;
   }
 
-  const rawId = String(
-    parsed.responseId ||
-      parsed.submissionId ||
-      parsed.ticketId ||
-      parsed.id ||
-      ''
-  ).trim();
-  const title = String(
-    parsed.title ||
-      parsed.requestTitle ||
-      parsed.subject ||
-      parsed.summary ||
-      parsed['Request Title'] ||
-      parsed['Task Title'] ||
-      ''
-  ).trim();
+  const rawId = pickFormField(parsed, [
+    'responseId',
+    'submissionId',
+    'ticketId',
+    'id',
+  ]);
 
-  if (!rawId) {
-    return {
-      ok: false,
-      error: 'Microsoft Forms payload must include responseId (or submissionId).',
-    };
+  let title = pickFormField(parsed, [
+    'title',
+    'requestTitle',
+    'taskTitle',
+    'subject',
+    'summary',
+    'requestName',
+    'taskName',
+    'request',
+    'topic',
+    'requirement',
+    'purpose',
+    'whatDoYouNeed',
+    'deliverable',
+    'reportName',
+  ]);
+
+  if (!title && Array.isArray(parsed.answers)) {
+    for (const entry of parsed.answers) {
+      if (entry && typeof entry === 'object') {
+        const rec = entry as Record<string, unknown>;
+        const ans = formatCellValue(rec.answer ?? rec.value);
+        if (ans) {
+          title = ans;
+          break;
+        }
+      }
+    }
+  } else if (!title && parsed.answers && typeof parsed.answers === 'object') {
+    for (const val of Object.values(parsed.answers as Record<string, unknown>)) {
+      const str = formatCellValue(val);
+      if (str) {
+        title = str;
+        break;
+      }
+    }
   }
+
+  if (!title) {
+    const skipKeys = new Set([
+      'id',
+      'responseid',
+      'submissionid',
+      'ticketid',
+      'starttime',
+      'completiontime',
+      'submittedat',
+      'submitdate',
+      'submissiontime',
+      'createdat',
+      'timestamp',
+      'email',
+      'responderemail',
+      'name',
+      'requestername',
+      'respondername',
+      'submittedby',
+      'priority',
+      'urgency',
+      'secret',
+      'formurl',
+      'responseurl',
+      'url',
+      'lastmodifiedtime',
+    ]);
+    for (const [k, v] of Object.entries(parsed)) {
+      if (skipKeys.has(normalizeHeaderKey(k))) continue;
+      if (v == null || (typeof v === 'object' && !(v instanceof Date))) continue;
+      const str = formatCellValue(v);
+      if (str) {
+        title = str;
+        break;
+      }
+    }
+  }
+
   if (!title) {
     return {
       ok: false,
-      error: 'Microsoft Forms payload must include a non-empty request title.',
+      error: 'Submission must include a non-empty request title or question answer.',
     };
   }
 
-  const cleanSlug = rawId.replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+  const submittedRaw = pickFormField(parsed, [
+    'completionTime',
+    'submittedAt',
+    'submitDate',
+    'submissionTime',
+    'startTime',
+    'createdAt',
+    'timestamp',
+  ]);
+  const parsedSubmitted = submittedRaw ? parseTimestampValue(submittedRaw) : null;
+  const submittedAtMs = parsedSubmitted ?? Date.now();
+
+  const rawEmail = pickFormField(parsed, ['responderEmail', 'email']);
+  const requesterName = (
+    pickFormField(parsed, [
+      'requesterName',
+      'responderName',
+      'submittedBy',
+      'requestedBy',
+      'yourName',
+      'fullName',
+      'employeeName',
+      'name',
+      'responder',
+    ]) ||
+    (rawEmail && rawEmail.toLowerCase() !== 'anonymous' ? rawEmail : '') ||
+    'Microsoft Forms Respondent'
+  ).slice(0, 100);
+
+  const cleanSlug = rawId
+    ? rawId.replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '')
+    : shortStableHash(`${title}|${requesterName}|${submittedRaw}`);
   const externalTicketId = (
     cleanSlug.toUpperCase().startsWith('MSF-') ? cleanSlug : `MSF-${cleanSlug}`
   ).slice(0, 128);
@@ -336,49 +519,45 @@ export function normalizeMicrosoftFormsPayload(
       t.taskCode.toLowerCase() === externalTicketId.toLowerCase()
   );
 
-  const submittedRaw =
-    parsed.submittedAt || parsed.submitDate || parsed.createdAt || parsed.timestamp;
-  const parsedSubmitted = submittedRaw ? Date.parse(String(submittedRaw)) : NaN;
-  const submittedAtMs =
-    !Number.isNaN(parsedSubmitted) && parsedSubmitted > 0
-      ? parsedSubmitted
-      : Date.now();
-
-  const requesterName = String(
-    parsed.requesterName ||
-      parsed.responderName ||
-      parsed.submittedBy ||
-      parsed.name ||
-      parsed.responder ||
-      parsed.responderEmail ||
-      parsed['Submitted By'] ||
-      'Microsoft Forms Respondent'
-  )
-    .trim()
-    .slice(0, 100);
-
-  const requesterTeam = String(
-    parsed.requestingTeam ||
-      parsed.requesterTeam ||
-      parsed.team ||
-      parsed.department ||
-      parsed['Requesting Team'] ||
-      'Hoora Team'
-  )
-    .trim()
-    .slice(0, 100);
+  const requesterTeam = (
+    pickFormField(parsed, [
+      'requestingTeam',
+      'requesterTeam',
+      'team',
+      'department',
+      'vertical',
+      'function',
+      'businessUnit',
+    ]) || 'Hoora Team'
+  ).slice(0, 100);
 
   const priority = normalizePriority(
-    String(parsed.priority || parsed.urgency || parsed['Priority'] || '')
+    pickFormField(parsed, ['priority', 'urgency', 'priorityLevel', 'impact'])
   );
   const taskType = normalizeTaskType(
-    String(parsed.taskType || parsed.category || parsed.requestType || parsed['Request Type'] || '')
+    pickFormField(parsed, [
+      'taskType',
+      'category',
+      'requestType',
+      'typeOfRequest',
+      'workType',
+    ])
   );
 
-  const slaHours = Number(parsed.tatHours || parsed.slaHours);
-  const parsedDeadline = parsed.deadline ? Date.parse(String(parsed.deadline)) : NaN;
+  const slaHours = Number(
+    pickFormField(parsed, ['tatHours', 'slaHours', 'hours']) || NaN
+  );
+  const deadlineRaw = pickFormField(parsed, [
+    'deadline',
+    'dueDate',
+    'expectedDate',
+    'targetDate',
+    'requiredBy',
+    'tat',
+  ]);
+  const parsedDeadline = deadlineRaw ? parseTimestampValue(deadlineRaw) : null;
   const tatDeadlineMs =
-    !Number.isNaN(parsedDeadline) && parsedDeadline > submittedAtMs
+    parsedDeadline && parsedDeadline > submittedAtMs
       ? parsedDeadline
       : !Number.isNaN(slaHours) && slaHours > 0
         ? submittedAtMs + slaHours * 3600000
@@ -392,18 +571,21 @@ export function normalizeMicrosoftFormsPayload(
         ? '4 Hours'
         : '1 Day';
 
-  const description = String(
-    parsed.description ||
-      parsed.details ||
-      parsed.requestDetails ||
-      parsed['Description'] ||
-      ''
-  )
-    .trim()
-    .slice(0, 1000);
+  const description = pickFormField(parsed, [
+    'description',
+    'details',
+    'requestDetails',
+    'requirementDetails',
+    'instructions',
+    'scope',
+    'problemStatement',
+    'context',
+    'notes',
+    'comments',
+  ]).slice(0, 1000);
 
   const externalUrl = sanitizeSafeHttpUrl(
-    parsed.responseUrl || parsed.formUrl || parsed.url,
+    pickFormField(parsed, ['responseUrl', 'formUrl', 'url']),
     MS_FORMS_OFFICIAL_URL
   );
 
@@ -434,6 +616,22 @@ export function normalizeMicrosoftFormsPayload(
       ? `Already exists in All Tasks (${externalTicketId}).`
       : null,
   };
+}
+
+export function parseMicrosoftFormsSpreadsheet(
+  buffer: ArrayBuffer
+): Array<Record<string, unknown>> {
+  const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
+  const firstSheetName = workbook.SheetNames[0];
+  if (!firstSheetName) return [];
+  const sheet = workbook.Sheets[firstSheetName];
+  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
+    defval: '',
+    raw: true,
+  });
+  return rawRows.filter((row) =>
+    Object.values(row).some((val) => formatCellValue(val) !== '')
+  );
 }
 
 export function getSuggestedNextStatusOptions(current: TaskStatus): TaskStatus[] {

@@ -1546,7 +1546,7 @@ async function assertOperationalAssignee(memberId: string): Promise<void> {
     const role = snap.data().role as UserRole | undefined;
     if (isNonOperationalRole(role, memberId)) {
       throw new Error(
-        'The primary Workspace Admin account cannot be assigned operational tasks.'
+        'View-only accounts cannot be assigned operational tasks.'
       );
     }
   }
@@ -1895,6 +1895,8 @@ export async function updateTaskDoc(
     delayReason: string;
     improvementNote: string;
     completedAtMs: number;
+    externalSource: ExternalSource;
+    externalTicketId: string;
   }>,
   auditContext?: {
     task: TaskItem;
@@ -1943,6 +1945,9 @@ export async function updateTaskDoc(
   }
   if (typeof patch.improvementNote === 'string') {
     sanitized.improvementNote = patch.improvementNote.trim().slice(0, 500);
+  }
+  if (typeof patch.externalTicketId === 'string') {
+    sanitized.externalTicketId = patch.externalTicketId.trim().slice(0, 128);
   }
 
   try {
@@ -2808,6 +2813,26 @@ async function deleteCollectionByWorkspace(
   return refs.length;
 }
 
+export async function deleteAuditHistoryLogs(logIds: string[]): Promise<number> {
+  const uniqueIds = Array.from(
+    new Set(logIds.map((id) => id.trim()).filter(Boolean))
+  );
+  if (uniqueIds.length === 0) return 0;
+
+  try {
+    for (let i = 0; i < uniqueIds.length; i += 400) {
+      const batch = writeBatch(db);
+      uniqueIds.slice(i, i + 400).forEach((id) => {
+        batch.delete(doc(db, 'taskAuditLogs', id));
+      });
+      await batch.commit();
+    }
+    return uniqueIds.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, 'taskAuditLogs');
+  }
+}
+
 export async function clearAllAuditHistory(): Promise<number> {
   try {
     return await deleteCollectionByWorkspace('taskAuditLogs');
@@ -2855,6 +2880,11 @@ export async function resetWorkspaceFresh(): Promise<{
 
 export function isUserAdmin(user: User | null, link: UserLink | null): boolean {
   return Boolean(user) && link?.role === 'admin';
+}
+
+export function isUserSuperAdmin(user: User | null, link: UserLink | null): boolean {
+  if (!user || !isUserAdmin(user, link)) return false;
+  return link?.memberId === SUPER_ADMIN_MEMBER_ID || isSuperAdminEmail(user.email);
 }
 
 export function isUserManager(user: User | null, link: UserLink | null): boolean {

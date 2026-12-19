@@ -3,19 +3,20 @@ import {
   Activity,
   AlertCircle,
   AlertTriangle,
+  ArrowUpRight,
   Check,
   CheckCircle2,
   ClipboardList,
   Code2,
   Copy,
   ExternalLink,
+  Eye,
   Inbox,
   Plus,
   RotateCcw,
   X,
 } from 'lucide-react';
 import {
-  MS_FORMS_EMBED_URL,
   MS_FORMS_OFFICIAL_URL,
   normalizeLaunchpadWebhookPayload,
 } from '../services/integrationService';
@@ -31,6 +32,7 @@ import {
   formatTimestamp,
   isUnassignedIncomingTask,
   TASK_PRIORITY_META,
+  TASK_STATUS_META,
   TASK_TYPE_META,
 } from '../utils/taskHelpers';
 
@@ -64,9 +66,7 @@ interface IncomingRequestsProps {
     suggestedTaskType: TaskType;
     suggestedTatLabel: string;
   }) => Promise<{ id: string; deduplicated: boolean }>;
-  onCreateTaskFromMicrosoftForm: (
-    rawJson: string
-  ) => Promise<{ ok: true; externalTicketId: string; deduplicated: boolean } | { ok: false; error: string }>;
+  onViewMsFormsInAllTasks: () => void;
   onConvertRequestToTask: (request: IncomingAnalyticsRequest) => void;
   onDismissRequest: (requestId: string) => Promise<void>;
   onRecordSyncLog: (input: {
@@ -98,29 +98,6 @@ const SAMPLE_WEBHOOK_JSON = JSON.stringify(
   2
 );
 
-const SAMPLE_MS_FORMS_JSON = JSON.stringify(
-  {
-    responseId: '1042',
-    title: 'Weekly city conversion & repeat cohort breakdown',
-    description:
-      'Need city-wise booking conversion funnel and repeat user split for the past 4 weeks ahead of Monday review.',
-    requesterName: 'Growth Ops',
-    requestingTeam: 'Growth & Marketing',
-    priority: 'high',
-    taskType: 'Ad-hoc Tasks',
-    slaHours: 4,
-    submittedAt: new Date().toISOString(),
-    answers: [
-      { question: 'Request Title', answer: 'Weekly city conversion & repeat cohort breakdown' },
-      { question: 'Requesting Team', answer: 'Growth & Marketing' },
-      { question: 'Priority', answer: 'High' },
-      { question: 'Target Metric / KPI', answer: 'D7 retention & booking conversion %' },
-    ],
-  },
-  null,
-  2
-);
-
 function getSafeExternalUrl(raw?: string): string | null {
   const val = (raw || '').trim();
   if (!val) return null;
@@ -143,7 +120,7 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
   readOnly = false,
   integrationStatus,
   onCreateIncomingRequest,
-  onCreateTaskFromMicrosoftForm,
+  onViewMsFormsInAllTasks,
   onConvertRequestToTask,
   onDismissRequest,
   onRecordSyncLog,
@@ -160,11 +137,9 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
   const [webhookError, setWebhookError] = useState<string | null>(null);
   const [ingestingWebhook, setIngestingWebhook] = useState(false);
 
-  // Microsoft Forms test payload modal
-  const [msFormsModalOpen, setMsFormsModalOpen] = useState(false);
-  const [msFormsJson, setMsFormsJson] = useState(SAMPLE_MS_FORMS_JSON);
-  const [msFormsError, setMsFormsError] = useState<string | null>(null);
-  const [ingestingMsForm, setIngestingMsForm] = useState(false);
+  const [selectedResponseTask, setSelectedResponseTask] = useState<TaskItem | null>(
+    null
+  );
 
   const [copiedEndpoint, setCopiedEndpoint] = useState(false);
   const [retryingLogId, setRetryingLogId] = useState<string | null>(null);
@@ -181,7 +156,10 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
   );
 
   const msFormsTasks = useMemo(
-    () => tasks.filter((t) => t.externalSource === 'microsoft_forms'),
+    () =>
+      tasks
+        .filter((t) => t.externalSource === 'microsoft_forms')
+        .sort((a, b) => (b.submittedAtMs || b.createdAtMs) - (a.submittedAtMs || a.createdAtMs)),
     [tasks]
   );
 
@@ -299,34 +277,6 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
       });
     } finally {
       setIngestingWebhook(false);
-    }
-  };
-
-  const handleIngestMsFormsTest = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setMsFormsError(null);
-    setIngestingMsForm(true);
-    try {
-      const res = await onCreateTaskFromMicrosoftForm(msFormsJson);
-      if (!res.ok) {
-        setMsFormsError('error' in res ? res.error : 'Invalid form payload.');
-        return;
-      }
-      if (res.deduplicated) {
-        setMsFormsError(
-          `Submission ${res.externalTicketId} already exists in All Tasks (deduplicated).`
-        );
-        return;
-      }
-      setMsFormsModalOpen(false);
-    } catch (err) {
-      setMsFormsError(
-        err instanceof Error
-          ? err.message
-          : 'Unable to synchronize form submission.'
-      );
-    } finally {
-      setIngestingMsForm(false);
     }
   };
 
@@ -524,16 +474,14 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
         <div className="space-y-5">
           <div className="bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
             <div className="space-y-1 max-w-2xl">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide rounded bg-yellow-400 text-slate-950">
-                  Primary Channel
-                </span>
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Analytics &amp; Data Request Form – Hoora
-                </h3>
+              <div className="text-xs font-semibold text-amber-700 dark:text-yellow-400">
+                Microsoft Forms · Automatic Response Feed
               </div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Analytics &amp; Data Request Form – Hoora
+              </h3>
               <p className="text-xs text-slate-600 dark:text-slate-400">
-                Official intake channel for Analytics &amp; Data requests. Synchronized submissions automatically create unassigned tasks in <strong>All Tasks</strong> for Admin assignment or team self-assignment.
+                Every response submitted on the Microsoft Form automatically appears below and inside <strong>All Tasks</strong> tagged with <code className="font-mono">Source: Microsoft Form</code>.
               </p>
               <div className="text-xs text-slate-500 dark:text-slate-400 break-all">
                 Form URL:{' '}
@@ -549,28 +497,23 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={onViewMsFormsInAllTasks}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-950 bg-yellow-400 hover:bg-yellow-300 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <span>View in All Tasks</span>
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </button>
               <a
                 href={MS_FORMS_OFFICIAL_URL}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 <span>Open Form</span>
               </a>
-              {!readOnly && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMsFormsError(null);
-                    setMsFormsModalOpen(true);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-slate-950 bg-yellow-400 hover:bg-yellow-300 rounded-md transition-colors cursor-pointer"
-                >
-                  <Code2 className="w-3.5 h-3.5" />
-                  <span>Test Form Payload</span>
-                </button>
-              )}
             </div>
           </div>
 
@@ -617,49 +560,121 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
 
           <div className="grid grid-cols-1 xl:grid-cols-3 gap-5 items-start">
             <div className="xl:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden shadow-xs">
-              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/90 flex items-center justify-between gap-3">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/90 flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    Embedded Microsoft Form
+                    Microsoft Form Responses
                   </h4>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Submit directly below or share the form link with requesting teams.
+                    Only submitted form responses appear here and in All Tasks as unassigned requests ready to be allotted.
                   </p>
                 </div>
-                <a
-                  href={MS_FORMS_OFFICIAL_URL}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 dark:text-yellow-300 hover:underline shrink-0"
-                >
-                  <span>Open in New Tab</span>
-                  <ExternalLink className="w-3 h-3" />
-                </a>
+                <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                  {msFormsTasks.length} response{msFormsTasks.length === 1 ? '' : 's'}
+                </span>
               </div>
-              <div className="p-3 bg-slate-50 dark:bg-slate-950 space-y-2.5">
-                <iframe
-                  src={MS_FORMS_EMBED_URL}
-                  title="Analytics & Data Request Form – Hoora"
-                  className="w-full h-[480px] border-0 rounded-lg bg-white"
-                  allowFullScreen
-                />
-                <div className="px-3 py-2 rounded-lg bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 text-[11px] text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
-                  <span>
-                    If the embedded form asks to sign in or stays blank, Microsoft Forms is set to{' '}
-                    <strong>Only people in my organization can respond</strong> (Microsoft blocks org login inside iframes). Change form settings to{' '}
-                    <strong>Anyone can respond</strong> for inline embed, or use <strong>Open Form</strong> in a new tab.
-                  </span>
+
+              {msFormsTasks.length === 0 ? (
+                <div className="px-6 py-12 text-center space-y-2">
+                  <div className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+                    Waiting for first form submission
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                    As soon as someone submits the Microsoft Form and the webhook delivers it, the response will show up here and in <strong>All Tasks</strong> automatically.
+                  </p>
                 </div>
-              </div>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[520px] overflow-y-auto">
+                  {msFormsTasks.map((task) => {
+                    const priorityMeta = TASK_PRIORITY_META[task.priority];
+                    const statusMeta = TASK_STATUS_META[task.status];
+                    const unassigned = isUnassignedIncomingTask(task);
+                    return (
+                      <div
+                        key={task.id}
+                        className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/60 dark:hover:bg-slate-800/30 transition-colors"
+                      >
+                        <div className="space-y-1 min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <span className="font-mono font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
+                              {task.taskCode}
+                            </span>
+                            {task.externalTicketId && (
+                              <span className="font-mono text-[11px] text-blue-700 dark:text-blue-300">
+                                {task.externalTicketId}
+                              </span>
+                            )}
+                            <span className={`font-semibold ${priorityMeta.textClass}`}>
+                              · {priorityMeta.label}
+                            </span>
+                            <span className={`font-medium ${statusMeta.textClass}`}>
+                              · {unassigned ? 'Unassigned' : statusMeta.label}
+                            </span>
+                          </div>
+                          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                            {task.title}
+                          </div>
+                          {task.description && (
+                            <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-1">
+                              {task.description}
+                            </p>
+                          )}
+                          <div className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                            <span>
+                              From:{' '}
+                              <strong className="text-slate-700 dark:text-slate-300">
+                                {task.requesterName || 'Respondent'}
+                              </strong>
+                              {task.requesterTeam ? ` (${task.requesterTeam})` : ''}
+                            </span>
+                            <span>·</span>
+                            <span>
+                              Assignee:{' '}
+                              <strong className="text-slate-700 dark:text-slate-300">
+                                {task.assigneeName || 'Unassigned'}
+                              </strong>
+                            </span>
+                            <span>·</span>
+                            <span className="tabular-nums">
+                              {formatTimestamp(task.submittedAtMs || task.createdAtMs)}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {task.submittedResponseSummary && (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedResponseTask(task)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>Details</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={onViewMsFormsInAllTasks}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-950 bg-yellow-400 hover:bg-yellow-300 rounded-md cursor-pointer"
+                          >
+                            <span>All Tasks</span>
+                            <ArrowUpRight className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4 shadow-xs">
               <div>
                 <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Automatic Response Sync (Power Automate)
+                  Automatic Webhook Connection
                 </h4>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  Connect Microsoft Forms via Power Automate (&ldquo;When a new response is submitted&rdquo; &rarr; &ldquo;Get response details&rdquo; &rarr; HTTP POST) to push every submission straight into <strong>All Tasks</strong>.
+                  Point your form automation (Power Automate, Zapier, Make, or Google Apps Script) to this POST endpoint so submitted responses appear here automatically with no manual import.
                 </p>
               </div>
 
@@ -667,9 +682,9 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
                 <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/80 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
                   <div>
-                    <div className="font-semibold">Webhook Secret Not Configured</div>
+                    <div className="font-semibold">Webhook Secret Not Active Here</div>
                     <div className="mt-0.5">
-                      Set <code className="font-mono">MS_FORMS_WEBHOOK_SECRET</code> in your server environment secrets so Power Automate POST requests are authenticated.
+                      Set <code className="font-mono">MS_FORMS_WEBHOOK_SECRET</code> in your hosting environment variables and redeploy to accept incoming form submissions.
                     </div>
                   </div>
                 </div>
@@ -686,7 +701,15 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
                 </div>
               )}
 
-              <div className="space-y-2 text-xs">
+              {integrationStatus.lastWebhookStatus === 'failed' &&
+                integrationStatus.lastWebhookError && (
+                  <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300 flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{integrationStatus.lastWebhookError}</span>
+                  </div>
+                )}
+
+              <div className="space-y-1.5 text-xs">
                 <div className="font-medium text-slate-700 dark:text-slate-300">
                   Webhook Endpoint (POST)
                 </div>
@@ -708,34 +731,9 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
                     <span>{copiedEndpoint ? 'Copied' : 'Copy'}</span>
                   </button>
                 </div>
-              </div>
-
-              <div className="space-y-1.5 text-xs text-slate-600 dark:text-slate-400">
-                <div>
-                  <span className="font-medium text-slate-800 dark:text-slate-200">
-                    Required Header:
-                  </span>{' '}
-                  <code className="font-mono text-[11px]">x-webhook-secret</code>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Required header: <code className="font-mono">x-webhook-secret</code> · Custom form question headers are mapped automatically and duplicate submissions are ignored.
                 </div>
-                <div className="font-medium text-slate-800 dark:text-slate-200 pt-1">
-                  Recommended JSON Body Fields:
-                </div>
-                <pre className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[11px] text-slate-700 dark:text-slate-300 overflow-x-auto">
-{`{
-  "responseId": "Response Id",
-  "title": "Request Title",
-  "description": "Details",
-  "requesterName": "Responder Name",
-  "requestingTeam": "Team",
-  "priority": "high | medium | low",
-  "taskType": "Ad-hoc | Recurring | Project",
-  "submittedAt": "Submission Time",
-  "answers": [{ "question": "...", "answer": "..." }]
-}`}
-                </pre>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Captured requests appear in <strong>All Tasks</strong> as unassigned so Admin can assign them or DA resources can click <strong>Self-Assign</strong>. Duplicate <code className="font-mono">responseId</code> values are automatically ignored.
-                </p>
               </div>
             </div>
           </div>
@@ -907,66 +905,52 @@ export const IncomingRequests: React.FC<IncomingRequestsProps> = ({
         </div>
       )}
 
-      {msFormsModalOpen && (
+      {selectedResponseTask && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-[1px]">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-lg overflow-hidden shadow-xl">
-            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-lg overflow-hidden shadow-xl max-h-[90vh] flex flex-col">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
               <div>
                 <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Test Microsoft Forms Submission Sync
+                  {selectedResponseTask.title}
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Validate a Microsoft Forms JSON payload and create an unassigned task in All Tasks.
+                  Microsoft Form Response · {selectedResponseTask.externalTicketId || selectedResponseTask.taskCode}
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setMsFormsModalOpen(false)}
+                onClick={() => setSelectedResponseTask(null)}
                 className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded cursor-pointer"
                 aria-label="Close modal"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-
-            <form onSubmit={handleIngestMsFormsTest} className="p-5 space-y-4 text-sm">
-              {msFormsError && (
-                <div className="p-2.5 rounded-md bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
-                  {msFormsError}
-                </div>
-              )}
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Microsoft Forms Submission JSON
-                </label>
-                <textarea
-                  rows={12}
-                  value={msFormsJson}
-                  onChange={(e) => setMsFormsJson(e.target.value)}
-                  className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:border-yellow-500 focus:outline-none"
-                />
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => setMsFormsModalOpen(false)}
-                  className="px-4 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={ingestingMsForm}
-                  className="px-4 py-2 text-xs font-semibold text-slate-950 bg-yellow-400 hover:bg-yellow-300 rounded-md transition-colors disabled:opacity-60 cursor-pointer"
-                >
-                  {ingestingMsForm
-                    ? 'Syncing to All Tasks...'
-                    : 'Sync Request to All Tasks'}
-                </button>
-              </div>
-            </form>
+            <div className="p-5 overflow-y-auto space-y-3 text-xs">
+              <pre className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200">
+                {selectedResponseTask.submittedResponseSummary}
+              </pre>
+            </div>
+            <div className="px-5 py-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setSelectedResponseTask(null)}
+                className="px-4 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedResponseTask(null);
+                  onViewMsFormsInAllTasks();
+                }}
+                className="inline-flex items-center gap-1 px-4 py-1.5 text-xs font-semibold text-slate-950 bg-yellow-400 hover:bg-yellow-300 rounded-md cursor-pointer"
+              >
+                <span>Open in All Tasks</span>
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -112,6 +112,10 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     toDatetimeLocalValue(Date.now() + 4 * 3600000)
   );
   const [updateNote, setUpdateNote] = useState('');
+  const [externalSource, setExternalSource] = useState<
+    'none' | 'microsoft_forms' | 'google_sheets' | 'hoora_launchpad'
+  >('none');
+  const [externalTicketId, setExternalTicketId] = useState('');
   const [saving, setSaving] = useState(false);
 
   const operationalMembers = getOperationalMembers(members);
@@ -143,6 +147,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setTatPreset('custom');
       setCustomDatetime(toDatetimeLocalValue(editingTask.tatDeadlineMs));
       setUpdateNote(editingTask.updateNote);
+      setExternalSource(editingTask.externalSource || 'none');
+      setExternalTicketId(editingTask.externalTicketId || '');
     } else if (prefillData) {
       const mappedPreset = resolvePresetFromTatLabel(prefillData.tatLabel);
       setTitle(prefillData.title);
@@ -159,6 +165,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
           ? `Linked ticket: ${prefillData.externalTicketId}`
           : ''
       );
+      setExternalSource(prefillData.externalSource || 'none');
+      setExternalTicketId(prefillData.externalTicketId || '');
     } else {
       setTitle('');
       setDescription('');
@@ -170,6 +178,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setTatPreset('4h');
       setCustomDatetime(toDatetimeLocalValue(computePresetDeadline('4h')));
       setUpdateNote('');
+      setExternalSource('none');
+      setExternalTicketId('');
     }
   }, [isOpen, editingTask, prefillData, isAdmin, currentMember, members]);
 
@@ -226,6 +236,18 @@ export const TaskModal: React.FC<TaskModalProps> = ({
           ? 'direct_team'
           : source;
 
+      const trimmedTicket = externalTicketId.trim();
+      const resolvedTicketId =
+        externalSource === 'microsoft_forms'
+          ? trimmedTicket
+            ? trimmedTicket.toUpperCase().startsWith('MSF-')
+              ? trimmedTicket
+              : `MSF-${trimmedTicket}`
+            : `MSF-${Date.now().toString(36).toUpperCase()}`
+          : externalSource === 'hoora_launchpad'
+            ? trimmedTicket || `LP-${Date.now().toString(36).toUpperCase()}`
+            : trimmedTicket;
+
       await onSave({
         title: title.trim(),
         description: description.trim(),
@@ -237,9 +259,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         tatLabel,
         tatDeadlineMs,
         updateNote: updateNote.trim(),
-        externalTicketId: prefillData?.externalTicketId,
+        externalTicketId: resolvedTicketId || undefined,
         externalUrl: prefillData?.externalUrl,
-        externalSource: prefillData?.externalSource,
+        externalSource,
       });
     } finally {
       setSaving(false);
@@ -313,7 +335,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
               taskTitle={title}
               rows={3}
               maxLength={1000}
-              placeholder="Start typing instructions (e.g. Booking Collection is / Monthly sales report should)..."
+              enableVoiceEnglish
+              placeholder="Start typing instructions or tap the mic to speak in any language (saved in English)..."
             />
           </div>
 
@@ -459,6 +482,55 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                 </select>
               )}
             </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Intake Origin Key (optional)
+              </label>
+              <select
+                value={externalSource}
+                disabled={Boolean(editingTask && !isAdmin)}
+                onChange={(e) => {
+                  const next = e.target.value as
+                    | 'none'
+                    | 'microsoft_forms'
+                    | 'google_sheets'
+                    | 'hoora_launchpad';
+                  setExternalSource(next);
+                  if (next !== 'none' && !editingTask && source === 'self_initiative') {
+                    setSource('direct_team');
+                  }
+                }}
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-md bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:border-yellow-500 focus:outline-none disabled:bg-slate-50 dark:disabled:bg-slate-800 disabled:text-slate-500"
+              >
+                <option value="none">Internal / Standard</option>
+                <option value="microsoft_forms">Microsoft Form</option>
+                <option value="hoora_launchpad">Hoora Launchpad</option>
+              </select>
+            </div>
+
+            {externalSource !== 'none' && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Form / Ticket ID (optional)
+                </label>
+                <input
+                  type="text"
+                  maxLength={64}
+                  disabled={Boolean(editingTask && !isAdmin)}
+                  value={externalTicketId}
+                  onChange={(e) => setExternalTicketId(e.target.value)}
+                  placeholder={
+                    externalSource === 'microsoft_forms'
+                      ? 'Auto or e.g. MSF-1042'
+                      : 'e.g. LP-DA-401'
+                  }
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:border-yellow-500 focus:outline-none disabled:bg-slate-50 dark:disabled:bg-slate-800 disabled:text-slate-500"
+                />
+              </div>
+            )}
           </div>
 
           <div>

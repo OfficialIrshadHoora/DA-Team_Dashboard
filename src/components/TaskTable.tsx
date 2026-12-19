@@ -297,16 +297,19 @@ export const TaskTable: React.FC<TaskTableProps> = ({
                         {TASK_TYPE_META[task.taskType].shortLabel}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span>{TASK_SOURCE_META[task.source].shortLabel}</span>
                       {task.externalSource !== 'none' &&
-                        EXTERNAL_SOURCE_META[task.externalSource]?.shortLabel && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-medium text-blue-700 dark:text-blue-400">
-                              {EXTERNAL_SOURCE_META[task.externalSource].shortLabel}
+                      EXTERNAL_SOURCE_META[task.externalSource]?.shortLabel ? (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 border border-blue-200/80 dark:border-blue-800/70 text-[11px] font-semibold text-blue-700 dark:text-blue-300">
+                          <span>Source: {EXTERNAL_SOURCE_META[task.externalSource].shortLabel}</span>
+                          {task.externalTicketId && (
+                            <span className="font-mono text-[10px] opacity-80">
+                              ({task.externalTicketId})
                             </span>
-                          </>
-                        )}
+                          )}
+                        </span>
+                      ) : (
+                        <span>{TASK_SOURCE_META[task.source].shortLabel}</span>
+                      )}
                       {task.approvalStatus === 'approved' && (
                         <>
                           <span aria-hidden="true">·</span>

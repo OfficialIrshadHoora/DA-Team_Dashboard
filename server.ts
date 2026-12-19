@@ -1,9 +1,40 @@
 import 'dotenv/config';
+import { GoogleGenAI } from '@google/genai';
 import crypto from 'crypto';
 import express, { Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+});
+
+const ALLOWED_AUDIO_MIME_TYPES = new Set([
+  'audio/webm',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/ogg',
+  'audio/aac',
+  'audio/flac',
+  'audio/m4a',
+  'audio/x-m4a',
+]);
+
+const VOICE_TO_ENGLISH_INSTRUCTION =
+  'Listen carefully to the audio clip. Regardless of which language the speaker uses (including Hindi, Marathi, Hinglish, regional languages, or any other language), transcribe and translate their speech into clear, natural, properly punctuated English text only. Output ONLY the English text — no quotes, no labels, no commentary, no original-language text. If the audio contains only silence or no intelligible speech, output nothing.';
+
+function normalizeAudioMimeType(raw: unknown): string {
+  const clean = String(raw || '').split(';')[0].trim().toLowerCase();
+  if (clean === 'audio/m4a' || clean === 'audio/x-m4a') return 'audio/mp4';
+  if (clean === 'audio/x-wav') return 'audio/wav';
+  if (clean === 'audio/mp3') return 'audio/mpeg';
+  return ALLOWED_AUDIO_MIME_TYPES.has(clean) ? clean : '';
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -316,6 +347,51 @@ function formatMsFormsSummary(
   return lines.join('\n').slice(0, 4000);
 }
 
+function normalizeHeaderKey(key: string): string {
+  return key.toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+function pickFormField(
+  body: Record<string, unknown>,
+  aliases: string[]
+): string {
+  const normalizedAliases = aliases.map(normalizeHeaderKey);
+  const topEntries = Object.entries(body);
+  for (const alias of normalizedAliases) {
+    for (const [k, v] of topEntries) {
+      if (v != null && typeof v !== 'object' && normalizeHeaderKey(k) === alias) {
+        const s = String(v).trim();
+        if (s) return s;
+      }
+    }
+  }
+  const answers = body.answers;
+  if (Array.isArray(answers)) {
+    for (const alias of normalizedAliases) {
+      for (const entry of answers) {
+        if (entry && typeof entry === 'object') {
+          const rec = entry as Record<string, unknown>;
+          const q = normalizeHeaderKey(String(rec.question || rec.label || ''));
+          const a = String(rec.answer || rec.value || '').trim();
+          if (q && a && (q === alias || q.includes(alias))) return a;
+        }
+      }
+    }
+  } else if (answers && typeof answers === 'object') {
+    const ansEntries = Object.entries(answers as Record<string, unknown>);
+    for (const alias of normalizedAliases) {
+      for (const [k, v] of ansEntries) {
+        const nk = normalizeHeaderKey(k);
+        if (v != null && typeof v !== 'object' && (nk === alias || nk.includes(alias))) {
+          const s = String(v).trim();
+          if (s) return s;
+        }
+      }
+    }
+  }
+  return '';
+}
+
 function normalizeServerMsFormsPayload(
   rawBody: unknown
 ): { ok: true; item: QueuedWebhookSubmission } | { ok: false; error: string } {
@@ -323,22 +399,80 @@ function normalizeServerMsFormsPayload(
     return { ok: false, error: 'Payload must be a JSON object.' };
   }
   const body = rawBody as Record<string, unknown>;
-  const rawResponseId = String(
-    body.responseId ||
-      body.submissionId ||
-      body.ticketId ||
-      body.id ||
-      ''
-  ).trim();
-  const title = String(
-    body.title ||
-      body.requestTitle ||
-      body.subject ||
-      body.summary ||
-      body['Request Title'] ||
-      body['Task Title'] ||
-      ''
-  ).trim();
+  const rawResponseId = pickFormField(body, [
+    'responseId',
+    'submissionId',
+    'ticketId',
+    'id',
+  ]);
+  let title = pickFormField(body, [
+    'title',
+    'requestTitle',
+    'taskTitle',
+    'subject',
+    'summary',
+    'requestName',
+    'taskName',
+    'request',
+    'topic',
+    'requirement',
+    'purpose',
+    'whatDoYouNeed',
+  ]);
+
+  if (!title && Array.isArray(body.answers)) {
+    for (const entry of body.answers) {
+      if (entry && typeof entry === 'object') {
+        const rec = entry as Record<string, unknown>;
+        const ans = String(rec.answer || rec.value || '').trim();
+        if (ans) {
+          title = ans;
+          break;
+        }
+      }
+    }
+  } else if (!title && body.answers && typeof body.answers === 'object') {
+    for (const val of Object.values(body.answers as Record<string, unknown>)) {
+      const str = String(val ?? '').trim();
+      if (str) {
+        title = str;
+        break;
+      }
+    }
+  }
+
+  if (!title) {
+    const skipKeys = new Set([
+      'responseid',
+      'submissionid',
+      'ticketid',
+      'id',
+      'submittedat',
+      'submitdate',
+      'createdat',
+      'timestamp',
+      'responderemail',
+      'requestername',
+      'respondername',
+      'submittedby',
+      'priority',
+      'urgency',
+      'secret',
+      'formurl',
+      'responseurl',
+      'url',
+    ]);
+    for (const [k, v] of Object.entries(body)) {
+      if (skipKeys.has(k.toLowerCase()) || typeof v === 'object' || v == null) {
+        continue;
+      }
+      const str = String(v).trim();
+      if (str) {
+        title = str;
+        break;
+      }
+    }
+  }
 
   if (!title) {
     return {
@@ -347,9 +481,38 @@ function normalizeServerMsFormsPayload(
     };
   }
 
+  const submittedRaw = pickFormField(body, [
+    'submittedAt',
+    'submitDate',
+    'submissionTime',
+    'createdAt',
+    'timestamp',
+  ]);
+  const parsedSubmitted = submittedRaw ? Date.parse(submittedRaw) : NaN;
+  const submittedAtMs =
+    !Number.isNaN(parsedSubmitted) && parsedSubmitted > 0
+      ? parsedSubmitted
+      : Date.now();
+
+  const requesterName = (
+    pickFormField(body, [
+      'requesterName',
+      'responderName',
+      'submittedBy',
+      'requestedBy',
+      'yourName',
+      'fullName',
+      'employeeName',
+      'name',
+      'responder',
+      'responderEmail',
+      'email',
+    ]) || 'Microsoft Forms Respondent'
+  ).slice(0, 100);
+
   const fallbackHash = crypto
     .createHash('sha1')
-    .update(`${title}|${String(body.responderEmail || body.requesterName || '')}|${String(body.submittedAt || body.submitDate || '')}`)
+    .update(`${title}|${requesterName}|${submittedRaw}`)
     .digest('hex')
     .slice(0, 10)
     .toUpperCase();
@@ -360,47 +523,43 @@ function normalizeServerMsFormsPayload(
     cleanId.toUpperCase().startsWith('MSF-') ? cleanId : `MSF-${cleanId}`
   ).slice(0, 128);
 
-  const submittedRaw =
-    body.submittedAt || body.submitDate || body.createdAt || body.timestamp;
-  const parsedSubmitted = submittedRaw ? Date.parse(String(submittedRaw)) : NaN;
-  const submittedAtMs =
-    !Number.isNaN(parsedSubmitted) && parsedSubmitted > 0
-      ? parsedSubmitted
-      : Date.now();
-
-  const requesterName = String(
-    body.requesterName ||
-      body.responderName ||
-      body.submittedBy ||
-      body.name ||
-      body.responder ||
-      body.responderEmail ||
-      body['Submitted By'] ||
-      'Microsoft Forms Respondent'
-  )
-    .trim()
-    .slice(0, 100);
-
-  const requesterTeam = String(
-    body.requestingTeam ||
-      body.requesterTeam ||
-      body.team ||
-      body.department ||
-      body['Requesting Team'] ||
-      'Hoora Team'
-  )
-    .trim()
-    .slice(0, 100);
+  const requesterTeam = (
+    pickFormField(body, [
+      'requestingTeam',
+      'requesterTeam',
+      'team',
+      'department',
+      'vertical',
+      'function',
+      'businessUnit',
+    ]) || 'Hoora Team'
+  ).slice(0, 100);
 
   const priority = normalizePriorityValue(
-    body.priority || body.urgency || body['Priority']
+    pickFormField(body, ['priority', 'urgency', 'priorityLevel', 'impact'])
   );
   const taskType = normalizeTaskTypeValue(
-    body.taskType || body.category || body.requestType || body['Request Type']
+    pickFormField(body, [
+      'taskType',
+      'category',
+      'requestType',
+      'typeOfRequest',
+      'workType',
+    ])
   );
 
-  const slaHours = Number(body.tatHours || body.slaHours);
-  const parsedDeadline = body.deadline ? Date.parse(String(body.deadline)) : NaN;
+  const slaHours = Number(
+    pickFormField(body, ['tatHours', 'slaHours', 'hours']) || NaN
+  );
+  const deadlineRaw = pickFormField(body, [
+    'deadline',
+    'dueDate',
+    'expectedDate',
+    'targetDate',
+    'requiredBy',
+    'tat',
+  ]);
+  const parsedDeadline = deadlineRaw ? Date.parse(deadlineRaw) : NaN;
   const tatDeadlineMs =
     !Number.isNaN(parsedDeadline) && parsedDeadline > submittedAtMs
       ? parsedDeadline
@@ -416,18 +575,21 @@ function normalizeServerMsFormsPayload(
         ? '4 Hours'
         : '1 Day';
 
-  const description = String(
-    body.description ||
-      body.details ||
-      body.requestDetails ||
-      body['Description'] ||
-      ''
-  )
-    .trim()
-    .slice(0, 1000);
+  const description = pickFormField(body, [
+    'description',
+    'details',
+    'requestDetails',
+    'requirementDetails',
+    'instructions',
+    'scope',
+    'problemStatement',
+    'context',
+    'notes',
+    'comments',
+  ]).slice(0, 1000);
 
   const externalUrl = sanitizeHttpUrl(
-    body.responseUrl || body.formUrl || body.url,
+    pickFormField(body, ['responseUrl', 'formUrl', 'url']),
     MS_FORMS_OFFICIAL_URL
   );
 
@@ -565,6 +727,75 @@ function enqueueWebhookItem(item: QueuedWebhookSubmission): {
 
 async function startServer() {
   const app = express();
+
+  app.post(
+    '/api/voice/transcribe-english',
+    express.json({ limit: '12mb' }),
+    async (req: Request, res: Response) => {
+      const user = await verifyFirebaseBearerToken(req);
+      if (!user) {
+        res.status(401).json({ error: 'Sign in required to use voice input.' });
+        return;
+      }
+
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(503).json({
+          error: 'Voice transcription service is not configured on the server.',
+        });
+        return;
+      }
+
+      const rawAudio = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64.trim() : '';
+      const mimeType = normalizeAudioMimeType(req.body?.mimeType);
+      if (!rawAudio || !mimeType) {
+        res.status(400).json({ error: 'Valid audio recording and MIME type are required.' });
+        return;
+      }
+      if (rawAudio.length > 10_500_000) {
+        res.status(413).json({ error: 'Recording is too large. Please keep voice notes under 2 minutes.' });
+        return;
+      }
+
+      try {
+        const interaction = await ai.interactions.create({
+          model: 'gemini-helium',
+          system_instruction: VOICE_TO_ENGLISH_INSTRUCTION,
+          generation_config: { thinking_level: 'minimal' },
+          input: [
+            {
+              type: 'audio',
+              mime_type: mimeType,
+              data: rawAudio,
+            },
+            {
+              type: 'text',
+              text: 'Convert this spoken audio into English text only.',
+            },
+          ],
+          store: false,
+        });
+
+        const text = (interaction.output_text || '').trim();
+        res.json({ text });
+      } catch (err) {
+        console.error('Voice transcription failed:', err);
+        const rawMsg = err instanceof Error ? err.message : 'Unable to transcribe audio.';
+        const status =
+          /429|RESOURCE_EXHAUSTED/i.test(rawMsg)
+            ? 429
+            : /403|PERMISSION_DENIED|API_KEY_INVALID/i.test(rawMsg)
+              ? 502
+              : 500;
+        res.status(status).json({
+          error:
+            status === 429
+              ? 'Voice transcription quota reached. Please try again shortly.'
+              : 'Unable to convert voice to English text right now.',
+        });
+      }
+    }
+  );
+
   app.use(express.json({ limit: '64kb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -584,6 +815,11 @@ async function startServer() {
   app.post('/api/webhooks/microsoft-forms', (req: Request, res: Response) => {
     const secret = (process.env.MS_FORMS_WEBHOOK_SECRET || '').trim();
     if (!secret) {
+      queueState.lastWebhookAtMs = Date.now();
+      queueState.lastWebhookStatus = 'failed';
+      queueState.lastWebhookError =
+        'Webhook hit received, but MS_FORMS_WEBHOOK_SECRET is not configured on the server.';
+      persistWebhookQueueState();
       res.status(503).json({
         ok: false,
         error:
@@ -592,6 +828,11 @@ async function startServer() {
       return;
     }
     if (!verifyWebhookSecret(req, secret)) {
+      queueState.lastWebhookAtMs = Date.now();
+      queueState.lastWebhookStatus = 'failed';
+      queueState.lastWebhookError =
+        'Webhook hit rejected (401): invalid or missing x-webhook-secret header.';
+      persistWebhookQueueState();
       res.status(401).json({ ok: false, error: 'Invalid or missing webhook secret.' });
       return;
     }

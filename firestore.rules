@@ -44,14 +44,29 @@ service cloud.firestore {
         request.auth.token.email.lower() in ['md.irshad@hoora.me', 'irshad.hoora@gmail.com'];
     }
 
+    function isSuperAdmin() {
+      return isAdminEmail() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/userLinks/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/userLinks/$(request.auth.uid)).data.role == 'admin' &&
+        get(/databases/$(database)/documents/userLinks/$(request.auth.uid)).data.memberId == 'mem_irshad'
+      );
+    }
+
     function isAdmin() {
       return isVerifiedUser() && (
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
-        isAdminEmail() || (
+        isAdminEmail() ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) || (
           exists(/databases/$(database)/documents/userLinks/$(request.auth.uid)) &&
           get(/databases/$(database)/documents/userLinks/$(request.auth.uid)).data.role == 'admin'
         )
       );
+    }
+
+    function isOperationalUserLink() {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/userLinks/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/userLinks/$(request.auth.uid)).data.role in ['supervisor', 'resource'];
     }
 
     function isReadOnlyViewer() {
@@ -632,14 +647,6 @@ service cloud.firestore {
 
     function isOperationalAssignee(memberId) {
       return isValidId(memberId) &&
-        memberId != 'mem_irshad' &&
-        existsAfter(/databases/$(database)/documents/members/$(memberId)) &&
-        getAfter(/databases/$(database)/documents/members/$(memberId)).data.role in ['admin', 'resource', 'supervisor'];
-    }
-
-    function isExistingOperationalAssignee(memberId) {
-      return isValidId(memberId) &&
-        memberId != 'mem_irshad' &&
         exists(/databases/$(database)/documents/members/$(memberId)) &&
         get(/databases/$(database)/documents/members/$(memberId)).data.role in ['admin', 'resource', 'supervisor'];
     }
@@ -650,40 +657,44 @@ service cloud.firestore {
       allow get: if isValidId(taskId) && isHooraMember() && (resource == null || existing().workspaceId == 'hoora-tech');
       allow list: if isHooraMember() && resource.data.workspaceId == 'hoora-tech';
 
-      allow create: if isValidId(taskId) && isHooraMember() && !isReadOnlyViewer() && isValidTask(incoming()) &&
+      allow create: if isValidId(taskId) && isVerifiedUser() && isValidTask(incoming()) &&
         (!('priority' in incoming()) || incoming().priority in ['low', 'medium', 'high']) &&
         incoming().createdByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time && (
           (
             isAdmin() && (
-              (incoming().status == 'pending_approval' && isExistingOperationalAssignee(incoming().intendedAssigneeId)) ||
+              (incoming().status == 'pending_approval' && isOperationalAssignee(incoming().intendedAssigneeId)) ||
               (incoming().status == 'pending' && incoming().assigneeId == '' && incoming().assigneeName == '' && (!('approvalStatus' in incoming()) || incoming().approvalStatus == 'not_required')) ||
               isOperationalAssignee(incoming().assigneeId)
             )
           ) || (
-            // Non-admin self-task (immediately active only for operational self)
-            incoming().source in ['direct_team', 'self_initiative'] &&
-            incoming().assigneeId == myMemberId() &&
-            incoming().status in ['in_progress', 'pending', 'completed'] &&
-            (!('approvalStatus' in incoming()) || incoming().approvalStatus == 'not_required') &&
-            (!('reviewedByUid' in incoming()) || incoming().reviewedByUid == '') &&
-            isOperationalAssignee(incoming().assigneeId)
-          ) || (
-            // Non-admin assignment request for another operational member -> MUST enter pending_approval
-            incoming().status == 'pending_approval' &&
-            incoming().approvalStatus == 'pending_approval' &&
-            incoming().assigneeId == '' &&
-            incoming().assigneeName == '' &&
-            isExistingOperationalAssignee(incoming().intendedAssigneeId) &&
-            incoming().requestedByUid == request.auth.uid &&
-            incoming().requestedByMemberId == myMemberId() &&
-            incoming().reviewedByUid == '' &&
-            incoming().reviewedAtMs == 0
+            isOperationalUserLink() && (
+              (
+                // Non-admin self-task (immediately active only for operational self)
+                incoming().source in ['direct_team', 'self_initiative'] &&
+                incoming().assigneeId == myMemberId() &&
+                incoming().status in ['in_progress', 'pending', 'completed'] &&
+                (!('approvalStatus' in incoming()) || incoming().approvalStatus == 'not_required') &&
+                (!('reviewedByUid' in incoming()) || incoming().reviewedByUid == '') &&
+                isOperationalAssignee(incoming().assigneeId)
+              ) || (
+                // Non-admin assignment request for another operational member -> MUST enter pending_approval
+                incoming().status == 'pending_approval' &&
+                incoming().approvalStatus == 'pending_approval' &&
+                incoming().assigneeId == '' &&
+                incoming().assigneeName == '' &&
+                isOperationalAssignee(incoming().intendedAssigneeId) &&
+                incoming().requestedByUid == request.auth.uid &&
+                incoming().requestedByMemberId == myMemberId() &&
+                incoming().reviewedByUid == '' &&
+                incoming().reviewedAtMs == 0
+              )
+            )
           )
         );
 
-      allow update: if isValidId(taskId) && isHooraMember() && !isReadOnlyViewer() && isValidTask(incoming()) &&
+      allow update: if isValidId(taskId) && isVerifiedUser() && isValidTask(incoming()) &&
         (!('priority' in incoming()) || incoming().priority in ['low', 'medium', 'high'] || (existing().priority == 'urgent' && incoming().priority == 'urgent')) &&
         incoming().workspaceId == existing().workspaceId &&
         incoming().createdByUid == existing().createdByUid &&
@@ -696,65 +707,70 @@ service cloud.firestore {
             ) && (
               !('intendedAssigneeId' in incoming()) ||
               incoming().intendedAssigneeId == '' ||
-              isExistingOperationalAssignee(incoming().intendedAssigneeId)
+              isOperationalAssignee(incoming().intendedAssigneeId)
             )
           ) || (
-            // Requester can cancel their own unreviewed pending_approval request
-            existing().status == 'pending_approval' &&
-            existing().createdByUid == request.auth.uid &&
-            incoming().status == 'cancelled' &&
-            incoming().assigneeId == '' &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
-          ) || (
-            // Assigned member updates their own active/approved task without touching assignment or approval fields
-            existing().assigneeId != '' &&
-            existing().assigneeId == myMemberId() &&
-            !(existing().status in ['pending_approval', 'rejected', 'cancelled']) &&
-            incoming().assigneeId == existing().assigneeId &&
-            incoming().source == existing().source &&
-            (
-              incoming().status in ['in_progress', 'pending', 'completed', 'cancelled'] ||
-              incoming().status == existing().status
-            ) && (
+            isOperationalUserLink() && (
               (
-                existing().source != 'allotted' &&
-                existing().status != 'approved' &&
-                (!('approvalStatus' in existing()) || existing().approvalStatus != 'approved') &&
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'title', 'description', 'taskType', 'priority', 'status', 'updateNote',
-                  'delayReason', 'improvementNote', 'completedAtMs',
-                  'tatLabel', 'tatDeadlineMs', 'updatedAt'
-                ])
+                // Requester can cancel their own unreviewed pending_approval request
+                existing().status == 'pending_approval' &&
+                existing().createdByUid == request.auth.uid &&
+                incoming().status == 'cancelled' &&
+                incoming().assigneeId == '' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
               ) || (
+                // Assigned member updates their own active/approved task without touching assignment or approval fields
+                existing().assigneeId != '' &&
+                existing().assigneeId == myMemberId() &&
+                !(existing().status in ['pending_approval', 'rejected', 'cancelled']) &&
+                incoming().assigneeId == existing().assigneeId &&
+                incoming().source == existing().source &&
                 (
-                  existing().source == 'allotted' ||
-                  existing().status == 'approved' ||
-                  ('approvalStatus' in existing() && existing().approvalStatus == 'approved')
-                ) &&
+                  incoming().status in ['in_progress', 'pending', 'completed', 'cancelled'] ||
+                  incoming().status == existing().status
+                ) && (
+                  (
+                    existing().source != 'allotted' &&
+                    existing().status != 'approved' &&
+                    (!('approvalStatus' in existing()) || existing().approvalStatus != 'approved') &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'title', 'description', 'taskType', 'priority', 'status', 'updateNote',
+                      'delayReason', 'improvementNote', 'completedAtMs',
+                      'tatLabel', 'tatDeadlineMs', 'updatedAt'
+                    ])
+                  ) || (
+                    (
+                      existing().source == 'allotted' ||
+                      existing().status == 'approved' ||
+                      ('approvalStatus' in existing() && existing().approvalStatus == 'approved')
+                    ) &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'status', 'updateNote', 'delayReason', 'improvementNote',
+                      'completedAtMs', 'updatedAt'
+                    ])
+                  )
+                )
+              ) || (
+                // Operational member atomically self-assigns an unassigned incoming request (prevents double-claim)
+                existing().assigneeId == '' &&
+                (!('intendedAssigneeId' in existing()) || existing().intendedAssigneeId == '') &&
+                existing().status == 'pending' &&
+                (!('approvalStatus' in existing()) || existing().approvalStatus == 'not_required') &&
+                incoming().assigneeId == myMemberId() &&
+                incoming().intendedAssigneeId == myMemberId() &&
+                isOperationalAssignee(incoming().assigneeId) &&
+                incoming().status == 'in_progress' &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
-                  'status', 'updateNote', 'delayReason', 'improvementNote',
-                  'completedAtMs', 'updatedAt'
+                  'assigneeId', 'assigneeName', 'intendedAssigneeId', 'intendedAssigneeName', 'status', 'updatedAt'
                 ])
               )
             )
-          ) || (
-            // Operational member atomically self-assigns an unassigned incoming request (prevents double-claim)
-            existing().assigneeId == '' &&
-            (!('intendedAssigneeId' in existing()) || existing().intendedAssigneeId == '') &&
-            existing().status == 'pending' &&
-            (!('approvalStatus' in existing()) || existing().approvalStatus == 'not_required') &&
-            incoming().assigneeId == myMemberId() &&
-            incoming().intendedAssigneeId == myMemberId() &&
-            isOperationalAssignee(incoming().assigneeId) &&
-            incoming().status == 'in_progress' &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'assigneeId', 'assigneeName', 'intendedAssigneeId', 'intendedAssigneeName', 'status', 'updatedAt'
-            ])
           )
         );
 
-      allow delete: if isValidId(taskId) && isHooraMember() && !isReadOnlyViewer() && (
+      allow delete: if isValidId(taskId) && isVerifiedUser() && (
         isAdmin() || (
+          isOperationalUserLink() &&
           existing().createdByUid == request.auth.uid &&
           existing().source != 'allotted' &&
           existing().status != 'approved' &&
@@ -767,15 +783,18 @@ service cloud.firestore {
     match /taskAuditLogs/{logId} {
       allow get: if isValidId(logId) && isAdmin() && (resource == null || existing().workspaceId == 'hoora-tech');
       allow list: if isAdmin() && resource.data.workspaceId == 'hoora-tech';
-      allow create: if isValidId(logId) && isHooraMember() && !isReadOnlyViewer() && isValidAuditLog(incoming()) &&
+      allow create: if isValidId(logId) && isVerifiedUser() && isValidAuditLog(incoming()) &&
         incoming().actorUid == request.auth.uid &&
         incoming().createdAt == request.time && (
-          isAdmin() ||
-          incoming().action in ['created_direct', 'submitted_for_approval', 'status_changed', 'task_completed', 'deadline_changed', 'cancelled'] ||
-          (incoming().action == 'reassigned' && incoming().intendedAssigneeId == myMemberId())
+          isAdmin() || (
+            isOperationalUserLink() && (
+              incoming().action in ['created_direct', 'submitted_for_approval', 'status_changed', 'task_completed', 'deadline_changed', 'cancelled'] ||
+              (incoming().action == 'reassigned' && incoming().intendedAssigneeId == myMemberId())
+            )
+          )
         );
       allow update: if false;
-      allow delete: if isValidId(logId) && isAdmin();
+      allow delete: if isValidId(logId) && isSuperAdmin();
     }
 
     // Notifications (intended assignees only notified after Admin approval/assignment)
@@ -789,22 +808,30 @@ service cloud.firestore {
       allow list: if isHooraMember() &&
         resource.data.workspaceId == 'hoora-tech' &&
         (isAdmin() || resource.data.recipientMemberId == myMemberId());
-      allow create: if isValidId(notificationId) && isHooraMember() && !isReadOnlyViewer() && isValidNotification(incoming()) &&
+      allow create: if isValidId(notificationId) && isVerifiedUser() && isValidNotification(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().read == false && (
           isAdmin() || (
-            incoming().type in ['approval_requested', 'task_completed'] &&
-            isAdminMemberId(incoming().recipientMemberId)
-          ) || (
-            incoming().type in ['deadline_approaching', 'task_overdue'] &&
-            (incoming().recipientMemberId == myMemberId() || isAdminMemberId(incoming().recipientMemberId))
+            isOperationalUserLink() && (
+              (
+                incoming().type in ['approval_requested', 'task_completed'] &&
+                isAdminMemberId(incoming().recipientMemberId)
+              ) || (
+                incoming().type in ['deadline_approaching', 'task_overdue'] &&
+                (incoming().recipientMemberId == myMemberId() || isAdminMemberId(incoming().recipientMemberId))
+              )
+            )
           )
         );
-      allow update: if isValidId(notificationId) && isHooraMember() && !isReadOnlyViewer() && isValidNotification(incoming()) &&
-        (isAdmin() || existing().recipientMemberId == myMemberId()) &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['read']);
-      allow delete: if isValidId(notificationId) && !isReadOnlyViewer() && (
-        isAdmin() || (isHooraMember() && existing().recipientMemberId == myMemberId())
+      allow update: if isValidId(notificationId) && isVerifiedUser() && isValidNotification(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['read']) && (
+          isAdmin() || (
+            isOperationalUserLink() &&
+            existing().recipientMemberId == myMemberId()
+          )
+        );
+      allow delete: if isValidId(notificationId) && isVerifiedUser() && (
+        isAdmin() || (isOperationalUserLink() && existing().recipientMemberId == myMemberId())
       );
     }
 
