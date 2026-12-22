@@ -199,15 +199,55 @@ export async function deletePublicRequest(
 export async function fetchPublicRequestsList(
   idToken: string
 ): Promise<PublicRequestsListResponse> {
-  const resp = await fetch('/api/public-requests', {
-    headers: { Authorization: `Bearer ${idToken}` },
-    cache: 'no-store',
-  });
+  let resp: Response | null = null;
+  let lastFetchErr: unknown = null;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      resp = await fetch('/api/public-requests', {
+        headers: { Authorization: `Bearer ${idToken}` },
+        cache: 'no-store',
+      });
+      if (resp.status >= 502 && resp.status <= 504 && attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        continue;
+      }
+      break;
+    } catch (err) {
+      lastFetchErr = err;
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        continue;
+      }
+    }
+  }
+
+  if (!resp) {
+    throw new Error(
+      lastFetchErr instanceof Error && lastFetchErr.message
+        ? `Unable to reach the server for public requests (${lastFetchErr.message}).`
+        : 'Unable to reach the server for public requests.'
+    );
+  }
+
+  const contentType = resp.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    const err = new Error(
+      `Public requests API returned an unexpected response (HTTP ${resp.status}). Please redeploy or refresh the app.`
+    ) as Error & { status?: number };
+    err.status = resp.status;
+    throw err;
+  }
+
   const data = (await resp.json().catch(() => ({}))) as Partial<PublicRequestsListResponse> & {
     error?: string;
   };
   if (!resp.ok || data.ok === false) {
-    throw new Error(data.error || 'Unable to load public requests from Firebase.');
+    const err = new Error(
+      data.error || `Unable to load public requests from Firebase (HTTP ${resp.status}).`
+    ) as Error & { status?: number };
+    err.status = resp.status;
+    throw err;
   }
   return {
     ok: true,

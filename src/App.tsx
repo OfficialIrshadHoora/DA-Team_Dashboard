@@ -451,7 +451,18 @@ export default function App() {
     setRefreshingPublicSheets(true);
     try {
       const token = await auth.currentUser.getIdToken();
-      const res = await fetchPublicRequestsList(token);
+      let res;
+      try {
+        res = await fetchPublicRequestsList(token);
+      } catch (firstErr) {
+        const status = (firstErr as { status?: number } | null)?.status;
+        if (status === 401 && auth.currentUser) {
+          const freshToken = await auth.currentUser.getIdToken(true);
+          res = await fetchPublicRequestsList(freshToken);
+        } else {
+          throw firstErr;
+        }
+      }
       setPublicSheetsConfigured(res.configured);
       setPublicRequests(res.requests);
       setPublicSheetsError(null);

@@ -1284,6 +1284,7 @@ async function startServer() {
         fetchedAtMs: Date.now(),
       });
     } catch (err) {
+      console.error('[GET /api/public-requests] Failed to load from Firestore:', err);
       const formatted = formatFirestoreBackendError(err);
       res.status(formatted.status).json({
         ok: false,
