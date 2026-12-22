@@ -6,8 +6,8 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  ClipboardList,
   History,
-  Inbox,
   LayoutGrid,
   LogOut,
   PanelLeftClose,
@@ -46,7 +46,6 @@ interface SidebarProps {
   currentUserPhotoUrl: string | null;
   currentRole: UserRole;
   pendingApprovalCount: number;
-  incomingRequestCount: number;
   onOpenTeamModal: () => void;
   onSignOut: () => void;
   mobileOpen: boolean;
@@ -74,7 +73,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   currentUserPhotoUrl,
   currentRole: _currentRole,
   pendingApprovalCount,
-  incomingRequestCount,
   onOpenTeamModal,
   onSignOut,
   mobileOpen,
@@ -136,10 +134,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
     ...(isAdmin
       ? [
           {
-            id: 'incoming' as WorkspaceView,
-            label: 'Incoming Requests',
-            badge: incomingRequestCount > 0 ? incomingRequestCount : undefined,
-            icon: <Inbox className="w-4 h-4 shrink-0" />,
+            id: 'public_form' as WorkspaceView,
+            label: 'Public Request Form',
+            icon: <ClipboardList className="w-4 h-4 shrink-0" />,
           },
         ]
       : []),

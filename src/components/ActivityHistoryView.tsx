@@ -254,7 +254,7 @@ export const ActivityHistoryView: React.FC<ActivityHistoryViewProps> = ({
                 ? 'Only the chosen record(s) will be permanently deleted. Other history records, active tasks, and team members remain intact.'
                 : confirmMode === 'history'
                   ? 'This permanently removes all activity history logs while keeping active tasks and team members intact.'
-                  : 'This permanently clears all tasks, activity history logs, notifications, incoming requests, sync logs, and closed invitations while keeping your team members and TAT settings intact.'}
+                  : 'This permanently clears all tasks, activity history logs, notifications, and closed invitations while keeping your team members and TAT settings intact.'}
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">

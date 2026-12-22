@@ -175,6 +175,7 @@ export const ROLE_META: Record<UserRole, { label: string; shortLabel: string }> 
 
 export type TaskStageKey =
   | 'all'
+  | 'new_unassigned'
   | 'pending_approval'
   | 'allotted'
   | 'in_progress'
@@ -187,6 +188,7 @@ export type CanonicalTaskStage = Exclude<TaskStageKey, 'all'>;
 export interface StageCounts {
   all: number;
   officialTotal: number;
+  new_unassigned: number;
   pending_approval: number;
   allotted: number;
   in_progress: number;
@@ -241,6 +243,10 @@ export const EXTERNAL_SOURCE_META: Record<
   { label: string; shortLabel: string }
 > = {
   none: { label: 'Manual Entry', shortLabel: '' },
+  public_request_form: {
+    label: 'Public Request Form',
+    shortLabel: 'Public Request Form',
+  },
   microsoft_forms: {
     label: 'Analytics & Data Request Form – Hoora (Microsoft Form)',
     shortLabel: 'Microsoft Form',
@@ -294,6 +300,11 @@ export const TASK_STATUS_META: Record<
   TaskStatus,
   { label: string; textClass: string; order: number }
 > = {
+  new_unassigned: {
+    label: 'New / Unassigned',
+    textClass: 'text-amber-700 dark:text-amber-300',
+    order: 0,
+  },
   pending_approval: {
     label: 'Pending Approval',
     textClass: 'text-amber-700 dark:text-amber-400',
@@ -362,6 +373,7 @@ export const DEFAULT_WORKSPACE_SETTINGS: WorkspaceSettings = {
  */
 export function isOfficialTask(task: TaskItem): boolean {
   return (
+    task.status !== 'new_unassigned' &&
     task.status !== 'pending_approval' &&
     task.status !== 'rejected' &&
     task.status !== 'cancelled' &&
@@ -371,7 +383,7 @@ export function isOfficialTask(task: TaskItem): boolean {
 
 export function isUnassignedIncomingTask(task: TaskItem): boolean {
   return (
-    task.status === 'pending' &&
+    (task.status === 'new_unassigned' || task.status === 'pending') &&
     task.assigneeId.trim() === '' &&
     task.intendedAssigneeId.trim() === ''
   );
@@ -394,6 +406,7 @@ export function getTaskStage(
   task: TaskItem,
   nowMs = Date.now()
 ): CanonicalTaskStage {
+  if (task.status === 'new_unassigned') return 'new_unassigned';
   if (task.status === 'pending_approval') return 'pending_approval';
   if (task.status === 'rejected' || task.status === 'cancelled') {
     return 'rejected_cancelled';
@@ -413,6 +426,7 @@ export function computeStageCounts(
   const counts: StageCounts = {
     all: tasks.length,
     officialTotal: 0,
+    new_unassigned: 0,
     pending_approval: 0,
     allotted: 0,
     in_progress: 0,

@@ -2,6 +2,26 @@ import { GoogleGenAI } from '@google/genai';
 import crypto from 'crypto';
 import { getStore } from '@netlify/blobs';
 import firebaseConfig from '../../firebase-applet-config.json';
+import {
+  checkSubmissionRateLimit,
+  createDefaultPublicFormConfig,
+  getPublicSafeFormFields,
+  PublicFormConfig,
+  sanitizeFormConfigInput,
+  sanitizePublicRequestPatch,
+  validateAndBuildPublicSubmission,
+} from '../../shared/publicRequestBackend';
+import {
+  deletePublicRequestFromFirestore,
+  formatFirestoreBackendError,
+  getRetentionStatusFromFirestore,
+  listPublicRequestsFromFirestore,
+  patchPublicRequestInFirestore,
+  resolveFirestoreFormConfig,
+  RETENTION_DAYS,
+  saveFirestoreFormConfig,
+  submitPublicRequestToFirestore,
+} from '../../shared/firebasePublicRequests';
 
 const ALLOWED_AUDIO_MIME_TYPES = new Set([
   'audio/webm',
@@ -47,6 +67,8 @@ function normalizeAudioMimeType(raw: unknown): string {
 const MS_FORMS_OFFICIAL_URL = 'https://forms.cloud.microsoft/r/0qZeAgMqej';
 const STORE_NAME = 'hoora-webhook-queue';
 const STATE_KEY = 'queue-state-v1';
+const FORM_CONFIG_KEY = 'public-form-config-v1';
+let memoryPublicFormConfig: PublicFormConfig = createDefaultPublicFormConfig();
 
 const FIREBASE_WEB_API_KEY = String(firebaseConfig.apiKey || '').trim();
 const FIREBASE_PROJECT_ID = String(firebaseConfig.projectId || '').trim();
@@ -195,6 +217,109 @@ async function verifyAdminCaller(
   } catch {
     return null;
   }
+}
+
+interface VerifiedWorkspaceMember extends VerifiedFirebaseUser {
+  memberId: string;
+  displayName: string;
+  role: string;
+  isAdmin: boolean;
+  isReadOnly: boolean;
+}
+
+async function verifyWorkspaceMember(
+  req: Request
+): Promise<VerifiedWorkspaceMember | null> {
+  const user = await verifyFirebaseBearerToken(req);
+  if (!user) return null;
+  const allowlistedAdmin = getAdminEmailAllowlist().has(user.email);
+
+  if (FIREBASE_PROJECT_ID) {
+    try {
+      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        FIREBASE_PROJECT_ID
+      )}/databases/${encodeURIComponent(
+        FIRESTORE_DATABASE_ID
+      )}/documents/userLinks/${encodeURIComponent(user.uid)}`;
+      const resp = await fetch(url, {
+        headers: { Authorization: `Bearer ${user.idToken}` },
+      });
+      if (resp.ok) {
+        const docData = (await resp.json()) as {
+          fields?: {
+            role?: { stringValue?: string };
+            memberId?: { stringValue?: string };
+            displayName?: { stringValue?: string };
+          };
+        };
+        const role = String(docData.fields?.role?.stringValue || 'resource').toLowerCase();
+        const isAdmin = allowlistedAdmin || role === 'admin';
+        return {
+          ...user,
+          memberId: String(docData.fields?.memberId?.stringValue || (isAdmin ? 'mem_irshad' : '')),
+          displayName: String(docData.fields?.displayName?.stringValue || user.email.split('@')[0]),
+          role: isAdmin ? 'admin' : role,
+          isAdmin,
+          isReadOnly: role === 'manager' || role === 'director',
+        };
+      }
+    } catch {
+      // Fall through to allowlist check
+    }
+  }
+
+  if (allowlistedAdmin) {
+    return {
+      ...user,
+      memberId: 'mem_irshad',
+      displayName: 'Irshad',
+      role: 'admin',
+      isAdmin: true,
+      isReadOnly: false,
+    };
+  }
+  return null;
+}
+
+async function loadBlobsFormConfig(): Promise<PublicFormConfig> {
+  try {
+    const store = getStore(STORE_NAME);
+    const parsed = (await store.get(FORM_CONFIG_KEY, {
+      type: 'json',
+    })) as Partial<PublicFormConfig> | null;
+    if (parsed && Array.isArray(parsed.fields) && parsed.fields.length > 0) {
+      return {
+        version: Number(parsed.version || 1),
+        updatedAtMs: Number(parsed.updatedAtMs || 0),
+        updatedByName: String(parsed.updatedByName || 'Admin'),
+        fields: parsed.fields,
+        archivedFields: Array.isArray(parsed.archivedFields) ? parsed.archivedFields : [],
+      };
+    }
+  } catch {
+    // Fallback to in-memory config
+  }
+  return memoryPublicFormConfig;
+}
+
+async function saveBlobsFormConfig(config: PublicFormConfig): Promise<void> {
+  memoryPublicFormConfig = config;
+  try {
+    const store = getStore(STORE_NAME);
+    await store.setJSON(FORM_CONFIG_KEY, config);
+  } catch {
+    // Ignore outside Blobs runtime
+  }
+}
+
+async function resolvePublicFormConfig(): Promise<PublicFormConfig> {
+  return resolveFirestoreFormConfig();
+}
+
+function getClientIpFromRequest(req: Request): string {
+  const xff = (req.headers.get('x-forwarded-for') || '').split(',')[0].trim();
+  const netlifyIp = (req.headers.get('x-nf-client-connection-ip') || '').trim();
+  return netlifyIp || xff || 'unknown';
 }
 
 function verifyWebhookSecret(req: Request, expectedSecret: string): boolean {
@@ -1041,6 +1166,298 @@ export default async function handler(req: Request): Promise<Response> {
       await saveQueueState(state);
     }
     return jsonResponse({ ok: true, pendingCount: state.pending.length });
+  }
+
+  // =========================================================================
+  // Custom Public Request Form + Google Sheets Storage Routes
+  // =========================================================================
+
+  if (method === 'GET' && route === '/public-request/form') {
+    try {
+      const config = await resolveFirestoreFormConfig();
+      return jsonResponse({
+        version: config.version,
+        fields: getPublicSafeFormFields(config),
+      });
+    } catch {
+      const fallback = createDefaultPublicFormConfig();
+      return jsonResponse({
+        version: fallback.version,
+        fields: getPublicSafeFormFields(fallback),
+      });
+    }
+  }
+
+  if (method === 'POST' && route === '/public-request/submit') {
+    const rate = checkSubmissionRateLimit(getClientIpFromRequest(req));
+    if (!rate.allowed) {
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          error: `Too many requests submitted recently. Please wait ${rate.retryAfterSeconds} seconds and try again.`,
+        }),
+        {
+          status: 429,
+          headers: {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-store',
+            'Retry-After': String(rate.retryAfterSeconds),
+          },
+        }
+      );
+    }
+
+    const bodyRes = await readJsonBody(req);
+    if (!bodyRes.ok) {
+      return jsonResponse(
+        { ok: false, error: 'error' in bodyRes ? bodyRes.error : 'Invalid JSON payload.' },
+        'status' in bodyRes ? bodyRes.status : 400
+      );
+    }
+
+    const config = await resolveFirestoreFormConfig();
+    const validated = validateAndBuildPublicSubmission(bodyRes.data, config);
+    if (!validated.ok) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: 'error' in validated ? validated.error : 'Invalid submission.',
+          fieldErrors: 'fieldErrors' in validated ? validated.fieldErrors : undefined,
+        },
+        400
+      );
+    }
+    if (validated.spam) {
+      return jsonResponse({ ok: true, requestId: 'REQ-IGNORED' }, 200);
+    }
+
+    try {
+      const saved = await submitPublicRequestToFirestore(validated.payload);
+      return jsonResponse(
+        {
+          ok: true,
+          requestId: saved.requestId,
+          deduplicated: saved.deduplicated,
+          submittedAtMs: saved.submittedAtMs,
+          title: validated.payload.title,
+        },
+        saved.deduplicated ? 200 : 201
+      );
+    } catch (err) {
+      const formatted = formatFirestoreBackendError(err);
+      return jsonResponse(
+        {
+          ok: false,
+          configured: !formatted.iamRequired,
+          error: formatted.error,
+        },
+        formatted.status
+      );
+    }
+  }
+
+  if (method === 'GET' && route === '/public-requests/config') {
+    const admin = await verifyAdminCaller(req);
+    if (!admin) {
+      return jsonResponse({ error: 'Admin authorization required.' }, 403);
+    }
+    const config = await resolveFirestoreFormConfig();
+    let configured = true;
+    let lastError: string | undefined;
+    let retention: Awaited<ReturnType<typeof getRetentionStatusFromFirestore>> | undefined;
+    try {
+      retention = await getRetentionStatusFromFirestore();
+    } catch (err) {
+      const formatted = formatFirestoreBackendError(err);
+      configured = !formatted.iamRequired;
+      lastError = formatted.error;
+    }
+    return jsonResponse({
+      config,
+      connection: {
+        configured,
+        source: configured ? 'firebase' : 'unconfigured',
+        retentionDays: RETENTION_DAYS,
+        lastError,
+        retention,
+      },
+    });
+  }
+
+  if (method === 'PUT' && route === '/public-requests/config') {
+    const member = await verifyWorkspaceMember(req);
+    if (!member || !member.isAdmin) {
+      return jsonResponse({ error: 'Admin authorization required.' }, 403);
+    }
+    const bodyRes = await readJsonBody(req);
+    if (!bodyRes.ok) {
+      return jsonResponse(
+        { error: 'error' in bodyRes ? bodyRes.error : 'Invalid JSON payload.' },
+        'status' in bodyRes ? bodyRes.status : 400
+      );
+    }
+    const existing = await resolveFirestoreFormConfig();
+    const sanitized = sanitizeFormConfigInput(bodyRes.data, existing, member.displayName);
+    if (!sanitized.ok) {
+      return jsonResponse(
+        { error: 'error' in sanitized ? sanitized.error : 'Invalid form configuration.' },
+        400
+      );
+    }
+
+    try {
+      await saveBlobsFormConfig(sanitized.config);
+      await saveFirestoreFormConfig(sanitized.config);
+      return jsonResponse({
+        ok: true,
+        config: sanitized.config,
+        syncedToSheets: true,
+        sheetSyncWarning: '',
+      });
+    } catch (err) {
+      const formatted = formatFirestoreBackendError(err);
+      return jsonResponse({ ok: false, error: formatted.error }, formatted.status);
+    }
+  }
+
+  if (method === 'POST' && route === '/public-requests/test-connection') {
+    const admin = await verifyAdminCaller(req);
+    if (!admin) {
+      return jsonResponse({ error: 'Admin authorization required.' }, 403);
+    }
+    try {
+      const retention = await getRetentionStatusFromFirestore();
+      return jsonResponse({
+        ok: true,
+        serverTimeMs: Date.now(),
+        retention,
+      });
+    } catch (err) {
+      const formatted = formatFirestoreBackendError(err);
+      return jsonResponse(
+        {
+          ok: false,
+          configured: !formatted.iamRequired,
+          error: formatted.error,
+        },
+        formatted.status
+      );
+    }
+  }
+
+  if (method === 'GET' && route === '/public-requests') {
+    const member = await verifyWorkspaceMember(req);
+    if (!member) {
+      return jsonResponse({ error: 'Authenticated workspace access required.' }, 401);
+    }
+    try {
+      const requests = await listPublicRequestsFromFirestore();
+      return jsonResponse({
+        ok: true,
+        configured: true,
+        requests,
+        fetchedAtMs: Date.now(),
+      });
+    } catch (err) {
+      const formatted = formatFirestoreBackendError(err);
+      return jsonResponse(
+        {
+          ok: false,
+          configured: !formatted.iamRequired,
+          error: formatted.error,
+        },
+        formatted.status
+      );
+    }
+  }
+
+  const patchMatch = route.match(/^\/public-requests\/([a-zA-Z0-9_-]{4,80})$/);
+  if (method === 'PATCH' && patchMatch) {
+    const member = await verifyWorkspaceMember(req);
+    if (!member) {
+      return jsonResponse({ error: 'Authenticated workspace access required.' }, 401);
+    }
+    if (member.isReadOnly) {
+      return jsonResponse({ error: 'Read-only accounts cannot modify public requests.' }, 403);
+    }
+    const bodyRes = await readJsonBody(req);
+    if (!bodyRes.ok) {
+      return jsonResponse(
+        { error: 'error' in bodyRes ? bodyRes.error : 'Invalid JSON payload.' },
+        'status' in bodyRes ? bodyRes.status : 400
+      );
+    }
+
+    const requestId = patchMatch[1];
+    const checked = sanitizePublicRequestPatch(bodyRes.data, {
+      uid: member.uid,
+      memberId: member.memberId,
+      name: member.displayName,
+      role: member.role,
+      isAdmin: member.isAdmin,
+    });
+    if (!checked.ok) {
+      return jsonResponse(
+        { error: 'error' in checked ? checked.error : 'Invalid update.' },
+        'status' in checked ? checked.status : 400
+      );
+    }
+
+    try {
+      const result = await patchPublicRequestInFirestore(
+        requestId,
+        checked.expectedLastUpdatedMs,
+        checked.patch
+      );
+
+      if (!result.ok) {
+        return jsonResponse(
+          {
+            ok: false,
+            conflict: 'conflict' in result ? result.conflict : false,
+            error: 'error' in result ? result.error : 'Unable to update request in Firebase.',
+          },
+          'status' in result ? result.status : 502
+        );
+      }
+
+      return jsonResponse({
+        ok: true,
+        requestId: result.requestId,
+        lastUpdatedMs: result.lastUpdatedMs,
+        appliedPatch: checked.patch,
+      });
+    } catch (err) {
+      const formatted = formatFirestoreBackendError(err);
+      return jsonResponse({ ok: false, error: formatted.error }, formatted.status);
+    }
+  }
+
+  if (method === 'DELETE' && patchMatch) {
+    const admin = await verifyAdminCaller(req);
+    if (!admin) {
+      return jsonResponse(
+        { error: 'Super Admin authorization required to delete public requests.' },
+        403
+      );
+    }
+    const requestId = patchMatch[1];
+    try {
+      const result = await deletePublicRequestFromFirestore(requestId);
+      if (!result.ok) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'error' in result ? result.error : 'Unable to delete request.',
+          },
+          'status' in result ? result.status : 404
+        );
+      }
+      return jsonResponse(result);
+    } catch (err) {
+      const formatted = formatFirestoreBackendError(err);
+      return jsonResponse({ ok: false, error: formatted.error }, formatted.status);
+    }
   }
 
   return jsonResponse({ error: 'Not found' }, 404);

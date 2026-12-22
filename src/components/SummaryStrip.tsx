@@ -15,6 +15,7 @@ export const SummaryStrip: React.FC<SummaryStripProps> = ({
   showRejectedCancelled = false,
 }) => {
   const includeClosed = showRejectedCancelled || counts.rejected_cancelled > 0;
+  const includeNewUnassigned = counts.new_unassigned > 0 || activeStage === 'new_unassigned';
 
   const items: Array<{
     key: TaskStageKey;
@@ -30,6 +31,17 @@ export const SummaryStrip: React.FC<SummaryStripProps> = ({
       accent: 'text-slate-900 dark:text-slate-100',
       dotClass: 'bg-slate-400',
     },
+    ...(includeNewUnassigned
+      ? [
+          {
+            key: 'new_unassigned' as TaskStageKey,
+            label: 'New / Unassigned',
+            value: counts.new_unassigned,
+            accent: 'text-indigo-700 dark:text-indigo-300',
+            dotClass: 'bg-indigo-500',
+          },
+        ]
+      : []),
     {
       key: 'pending_approval',
       label: 'Pending Approval',
@@ -78,11 +90,16 @@ export const SummaryStrip: React.FC<SummaryStripProps> = ({
       : []),
   ];
 
+  const colClass =
+    items.length >= 8
+      ? 'lg:grid-cols-8'
+      : items.length === 7
+        ? 'lg:grid-cols-7'
+        : 'lg:grid-cols-6';
+
   return (
     <div
-      className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl grid grid-cols-2 sm:grid-cols-3 ${
-        includeClosed ? 'lg:grid-cols-7' : 'lg:grid-cols-6'
-      } divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800 overflow-hidden shadow-xs transition-colors shrink-0`}
+      className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl grid grid-cols-2 sm:grid-cols-3 ${colClass} divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800 overflow-hidden shadow-xs transition-colors shrink-0`}
     >
       {items.map((item) => {
         const isActive = activeStage === item.key;

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ShieldAlert, X } from 'lucide-react';
 import {
+  ExternalSource,
   TaskItem,
   TaskPriority,
   TaskSource,
@@ -30,7 +31,7 @@ interface TaskModalProps {
     tatLabel: string;
     externalTicketId?: string;
     externalUrl?: string;
-    externalSource?: 'none' | 'microsoft_forms' | 'google_sheets' | 'hoora_launchpad';
+    externalSource?: ExternalSource;
   } | null;
   members: TeamMember[];
   isAdmin: boolean;
@@ -49,7 +50,7 @@ interface TaskModalProps {
     updateNote: string;
     externalTicketId?: string;
     externalUrl?: string;
-    externalSource?: 'none' | 'microsoft_forms' | 'google_sheets' | 'hoora_launchpad';
+    externalSource?: ExternalSource;
   }) => Promise<void>;
 }
 
@@ -112,9 +113,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     toDatetimeLocalValue(Date.now() + 4 * 3600000)
   );
   const [updateNote, setUpdateNote] = useState('');
-  const [externalSource, setExternalSource] = useState<
-    'none' | 'microsoft_forms' | 'google_sheets' | 'hoora_launchpad'
-  >('none');
+  const [externalSource, setExternalSource] = useState<ExternalSource>('none');
   const [externalTicketId, setExternalTicketId] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -236,17 +235,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
           ? 'direct_team'
           : source;
 
-      const trimmedTicket = externalTicketId.trim();
-      const resolvedTicketId =
-        externalSource === 'microsoft_forms'
-          ? trimmedTicket
-            ? trimmedTicket.toUpperCase().startsWith('MSF-')
-              ? trimmedTicket
-              : `MSF-${trimmedTicket}`
-            : `MSF-${Date.now().toString(36).toUpperCase()}`
-          : externalSource === 'hoora_launchpad'
-            ? trimmedTicket || `LP-${Date.now().toString(36).toUpperCase()}`
-            : trimmedTicket;
+      const resolvedTicketId = externalTicketId.trim();
 
       await onSave({
         title: title.trim(),
@@ -484,54 +473,22 @@ export const TaskModal: React.FC<TaskModalProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          {externalSource !== 'none' && (
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Intake Origin Key (optional)
+                Reference Ticket / Request ID (optional)
               </label>
-              <select
-                value={externalSource}
+              <input
+                type="text"
+                maxLength={64}
                 disabled={Boolean(editingTask && !isAdmin)}
-                onChange={(e) => {
-                  const next = e.target.value as
-                    | 'none'
-                    | 'microsoft_forms'
-                    | 'google_sheets'
-                    | 'hoora_launchpad';
-                  setExternalSource(next);
-                  if (next !== 'none' && !editingTask && source === 'self_initiative') {
-                    setSource('direct_team');
-                  }
-                }}
-                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-md bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:border-yellow-500 focus:outline-none disabled:bg-slate-50 dark:disabled:bg-slate-800 disabled:text-slate-500"
-              >
-                <option value="none">Internal / Standard</option>
-                <option value="microsoft_forms">Microsoft Form</option>
-                <option value="hoora_launchpad">Hoora Launchpad</option>
-              </select>
+                value={externalTicketId}
+                onChange={(e) => setExternalTicketId(e.target.value)}
+                placeholder="e.g. REQ-20261221-XXXXXX"
+                className="w-full px-3 py-2 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:border-yellow-500 focus:outline-none disabled:bg-slate-50 dark:disabled:bg-slate-800 disabled:text-slate-500"
+              />
             </div>
-
-            {externalSource !== 'none' && (
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Form / Ticket ID (optional)
-                </label>
-                <input
-                  type="text"
-                  maxLength={64}
-                  disabled={Boolean(editingTask && !isAdmin)}
-                  value={externalTicketId}
-                  onChange={(e) => setExternalTicketId(e.target.value)}
-                  placeholder={
-                    externalSource === 'microsoft_forms'
-                      ? 'Auto or e.g. MSF-1042'
-                      : 'e.g. LP-DA-401'
-                  }
-                  className="w-full px-3 py-2 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:border-yellow-500 focus:outline-none disabled:bg-slate-50 dark:disabled:bg-slate-800 disabled:text-slate-500"
-                />
-              </div>
-            )}
-          </div>
+          )}
 
           <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">

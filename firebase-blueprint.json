@@ -314,6 +314,120 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "PublicFormConfig": {
+      "title": "PublicFormConfig",
+      "description": "Published Admin-controlled schema for the custom Public Request Form (server-managed via Admin SDK).",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "version": { "type": "number" },
+        "updatedAtMs": { "type": "number" },
+        "updatedByName": { "type": "string", "maxLength": 100 },
+        "fields": { "type": "array" },
+        "archivedFields": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "version", "updatedAtMs", "updatedByName", "fields", "archivedFields", "updatedAt"]
+    },
+    "PublicRequest": {
+      "title": "PublicRequest",
+      "description": "Public Request Form response stored exclusively in Firebase Firestore with a strict 365-day retentionDeleteAt timestamp based on original submission time.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "requestId": { "type": "string", "minLength": 4, "maxLength": 80 },
+        "idempotencyKeyHash": { "type": "string", "maxLength": 64 },
+        "submittedAtMs": { "type": "number" },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "retentionDeleteAt": { "type": "string", "format": "date-time" },
+        "values": { "type": "object" },
+        "fieldLabels": { "type": "object" },
+        "name": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "title": { "type": "string", "maxLength": 200 },
+        "requestingTeam": { "type": "string", "maxLength": 120 },
+        "requestCategory": { "type": "string", "maxLength": 120 },
+        "primaryUseCase": { "type": "string", "maxLength": 2000 },
+        "relatedLink": { "type": "string", "maxLength": 500 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "source": { "type": "string", "enum": ["Public Request Form"] },
+        "status": {
+          "type": "string",
+          "enum": ["new_unassigned", "pending_approval", "approved", "allotted", "rejected", "in_progress", "pending", "completed", "cancelled"]
+        },
+        "priority": { "type": "string", "enum": ["low", "medium", "high"] },
+        "assignedToId": { "type": "string", "maxLength": 128 },
+        "assignedToName": { "type": "string", "maxLength": 100 },
+        "assignmentDateMs": { "type": "number" },
+        "lastUpdatedMs": { "type": "number" },
+        "internalInstructions": { "type": "string", "maxLength": 2000 },
+        "updateNote": { "type": "string", "maxLength": 500 },
+        "delayReason": { "type": "string", "maxLength": 200 },
+        "improvementNote": { "type": "string", "maxLength": 500 },
+        "completedAtMs": { "type": "number" },
+        "tatLabel": { "type": "string", "maxLength": 60 },
+        "tatDeadlineMs": { "type": "number" },
+        "commentCount": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "requestId", "submittedAtMs", "submittedAt", "retentionDeleteAt", "title", "status", "priority", "lastUpdatedMs", "updatedAt"]
+    },
+    "PublicRequestComment": {
+      "title": "PublicRequestComment",
+      "description": "Internal comment subcollection record linked to a PublicRequest, deleted automatically with its parent after 365 days.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "requestId": { "type": "string", "minLength": 4, "maxLength": 80 },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorMemberId": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 100 },
+        "authorRole": { "type": "string", "enum": ["admin", "director", "manager", "supervisor", "resource"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "retentionDeleteAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "requestId", "id", "authorName", "text", "createdAtMs", "createdAt", "retentionDeleteAt"]
+    },
+    "PublicRequestIdempotency": {
+      "title": "PublicRequestIdempotency",
+      "description": "Server-only deduplication marker preventing accidental duplicate public submissions, auto-expired after 365 days.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "requestId": { "type": "string", "minLength": 4, "maxLength": 80 },
+        "submittedAtMs": { "type": "number" },
+        "retentionDeleteAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "requestId", "submittedAtMs", "retentionDeleteAt", "createdAt"]
+    },
+    "RetentionAuditLog": {
+      "title": "RetentionAuditLog",
+      "description": "Server-only log summarizing each daily 12-month retention cleanup execution.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "runId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "runAtMs": { "type": "number" },
+        "triggeredBy": { "type": "string", "enum": ["cloud_function_schedule", "server_schedule"] },
+        "retentionDays": { "type": "number" },
+        "cutoffMs": { "type": "number" },
+        "deletedRequests": { "type": "number" },
+        "deletedComments": { "type": "number" },
+        "deletedIdempotencyKeys": { "type": "number" },
+        "deletedNotifications": { "type": "number" },
+        "deletedAuditLogs": { "type": "number" },
+        "deletedRetentionLogs": { "type": "number" },
+        "status": { "type": "string", "enum": ["completed", "failed"] },
+        "durationMs": { "type": "number" },
+        "errorMessage": { "type": "string", "maxLength": 500 },
+        "runAt": { "type": "string", "format": "date-time" },
+        "retentionDeleteAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "runId", "runAtMs", "triggeredBy", "retentionDays", "cutoffMs", "status", "runAt", "retentionDeleteAt"]
     }
   },
   "firestore": {
@@ -360,6 +474,26 @@
     "/syncLogs/{logId}": {
       "schema": { "$ref": "#/entities/IntegrationSyncLog" },
       "description": "Admin-only synchronization audit and retry log for external integrations."
+    },
+    "/publicFormConfig/{configId}": {
+      "schema": { "$ref": "#/entities/PublicFormConfig" },
+      "description": "Published Public Request Form builder configuration (writes strictly server-side via Admin SDK)."
+    },
+    "/publicRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/PublicRequest" },
+      "description": "Public Request Form submissions stored exclusively in Firebase with 365-day automated backend cleanup."
+    },
+    "/publicRequests/{requestId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/PublicRequestComment" },
+      "description": "Internal comments linked to a PublicRequest; deleted automatically with the parent after 365 days."
+    },
+    "/publicRequestIdempotency/{keyHash}": {
+      "schema": { "$ref": "#/entities/PublicRequestIdempotency" },
+      "description": "Server-only duplicate submission guard markers; deleted automatically after 365 days."
+    },
+    "/retentionAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/RetentionAuditLog" },
+      "description": "Server-only audit records of daily 12-month retention cleanup runs."
     }
   }
 }

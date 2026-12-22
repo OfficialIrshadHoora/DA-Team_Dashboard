@@ -59,6 +59,7 @@ interface TaskTableProps {
   onCreateTask: () => void;
   onAssignUnassignedTask?: (task: TaskItem, assigneeId: string) => Promise<void>;
   onSelfAssignTask?: (task: TaskItem) => Promise<void>;
+  onOpenPublicRequest?: (task: TaskItem) => void;
   fillHeight?: boolean;
 }
 
@@ -116,6 +117,7 @@ export const TaskTable: React.FC<TaskTableProps> = ({
   onCreateTask,
   onAssignUnassignedTask,
   onSelfAssignTask,
+  onOpenPublicRequest,
   fillHeight = false,
 }) => {
   const memberPool = allMembers || members;
@@ -207,20 +209,26 @@ export const TaskTable: React.FC<TaskTableProps> = ({
               const remainingMs = getTaskRemainingMs(task);
 
               const isUnassigned = isUnassignedIncomingTask(task);
+              const isPublicSheet = Boolean(task.isPublicSheetRecord);
               const canEditStatus =
-                !readOnly && isOfficial && (isAdmin || task.assigneeId === currentMemberId);
+                !readOnly &&
+                (isOfficial || (isPublicSheet && isAdmin)) &&
+                (isAdmin || task.assigneeId === currentMemberId);
               const canEditDetails =
                 !readOnly &&
-                ((isAdmin && isUnassigned) ||
-                  (isOfficial &&
-                    (isAdmin ||
-                      (task.assigneeId === currentMemberId &&
-                        task.source !== 'allotted' &&
-                        task.approvalStatus !== 'approved'))));
+                ((isPublicSheet && (isAdmin || task.assigneeId === currentMemberId || isUnassigned)) ||
+                  (!isPublicSheet &&
+                    ((isAdmin && isUnassigned) ||
+                      (isOfficial &&
+                        (isAdmin ||
+                          (task.assigneeId === currentMemberId &&
+                            task.source !== 'allotted' &&
+                            task.approvalStatus !== 'approved'))))));
               const canDelete =
                 !readOnly &&
                 (isAdmin ||
-                  (task.createdByUid === currentUserUid &&
+                  (!isPublicSheet &&
+                    task.createdByUid === currentUserUid &&
                     task.source !== 'allotted' &&
                     task.status !== 'approved' &&
                     task.approvalStatus !== 'approved'));
@@ -319,24 +327,52 @@ export const TaskTable: React.FC<TaskTableProps> = ({
                         </>
                       )}
                     </div>
-                    {(task.requesterName || task.requesterTeam || task.submittedResponseSummary) && (
-                      <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                    {(task.requesterName ||
+                      task.requesterTeam ||
+                      task.requesterEmail ||
+                      task.requestCategory ||
+                      task.submittedResponseSummary) && (
+                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
                         {(task.requesterName || task.requesterTeam) && (
                           <span>
-                            From: <strong className="text-slate-700 dark:text-slate-300">{task.requesterName || 'Requester'}</strong>
+                            From:{' '}
+                            <strong className="text-slate-700 dark:text-slate-300">
+                              {task.requesterName || 'Requester'}
+                            </strong>
                             {task.requesterTeam ? ` (${task.requesterTeam})` : ''}
+                          </span>
+                        )}
+                        {task.requesterEmail && (
+                          <span className="truncate max-w-[200px]" title={task.requesterEmail}>
+                            {task.requesterEmail}
+                          </span>
+                        )}
+                        {task.requestCategory && (
+                          <span className="text-slate-600 dark:text-slate-300 font-medium">
+                            {task.requestCategory}
                           </span>
                         )}
                         {task.submittedResponseSummary && (
                           <button
                             type="button"
-                            onClick={() => setDetailsTask(task)}
+                            onClick={() =>
+                              isPublicSheet && onOpenPublicRequest
+                                ? onOpenPublicRequest(task)
+                                : setDetailsTask(task)
+                            }
                             className="inline-flex items-center gap-1 font-medium text-slate-700 dark:text-yellow-300 hover:underline cursor-pointer"
                           >
                             <FileText className="w-3 h-3" />
-                            <span>View Form Details</span>
+                            <span>
+                              {isPublicSheet ? 'View Request' : 'View Form Details'}
+                            </span>
                           </button>
                         )}
+                      </div>
+                    )}
+                    {isPublicSheet && (
+                      <div className="mt-0.5 text-[10px] text-slate-400 dark:text-slate-500 tabular-nums">
+                        Submitted: {formatTimestamp(task.submittedAtMs)}
                       </div>
                     )}
                   </td>
@@ -447,6 +483,11 @@ export const TaskTable: React.FC<TaskTableProps> = ({
                               : statusMeta.textClass
                           }`}
                         >
+                          {task.status === 'new_unassigned' && (
+                            <option value="new_unassigned" className="text-amber-700 dark:text-amber-300">
+                              New / Unassigned
+                            </option>
+                          )}
                           {task.status === 'allotted' && (
                             <option value="allotted" className="text-slate-700 dark:text-slate-200">
                               Approved / Allotted
@@ -598,7 +639,7 @@ export const TaskTable: React.FC<TaskTableProps> = ({
 
                   <td className="py-2.5 pl-2 pr-4 align-top text-right whitespace-nowrap">
                     <div className="inline-flex items-center gap-0.5">
-                      {isAdmin && (
+                      {isAdmin && !isPublicSheet && (
                         <button
                           type="button"
                           onClick={() => onOpenAudit(task)}
@@ -612,7 +653,11 @@ export const TaskTable: React.FC<TaskTableProps> = ({
                       {canEditDetails && (
                         <button
                           type="button"
-                          onClick={() => onEditTask(task)}
+                          onClick={() =>
+                            isPublicSheet && onOpenPublicRequest
+                              ? onOpenPublicRequest(task)
+                              : onEditTask(task)
+                          }
                           className="p-1.5 text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 rounded hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                           aria-label={`Edit ${task.title}`}
                         >

@@ -10,6 +10,7 @@ import {
   Menu,
   Moon,
   Plus,
+  RefreshCw,
   Search,
   ShieldCheck,
   SlidersHorizontal,
@@ -20,13 +21,11 @@ import { AuthGate } from './components/AuthGate';
 import { CalendarWorkloadView } from './components/CalendarWorkloadView';
 import { DailyChecklist } from './components/DailyChecklist';
 import { ImprovementModal } from './components/ImprovementModal';
-import {
-  IncomingRequests,
-  IntegrationStatusSummary,
-} from './components/IncomingRequests';
 import { NotificationBell } from './components/NotificationBell';
 import { PendingApprovals } from './components/PendingApprovals';
 import { PerformanceReport } from './components/PerformanceReport';
+import { PublicRequestDetailModal } from './components/PublicRequestDetailModal';
+import { PublicRequestFormAdmin } from './components/PublicRequestFormAdmin';
 import { Sidebar } from './components/Sidebar';
 import { SummaryStrip } from './components/SummaryStrip';
 import { TaskAuditModal } from './components/TaskAuditModal';
@@ -47,10 +46,8 @@ import {
   claimOpenInvitation,
   cleanupRemovedDemoProfiles,
   clearAllAuditHistory,
-  createIncomingRequest,
   createInvitation,
   createTaskDoc,
-  createUnassignedTaskFromExternal,
   deleteAuditHistoryLogs,
   deleteTaskDoc,
   ensureAdminSetup,
@@ -66,7 +63,6 @@ import {
   markNotificationRead,
   migrateUrgentPrioritiesToHigh,
   reconcileAcceptedInvitations,
-  recordSyncLog,
   rejectTaskRequest,
   removeTeamMember,
   resetWorkspaceFresh,
@@ -74,31 +70,27 @@ import {
   revokeInvitation,
   saveWorkspaceSettings,
   selfAssignUnassignedTask,
-  subscribeIncomingRequests,
   subscribeInvitations,
   subscribeMemberContacts,
   subscribeMembers,
   subscribeNotifications,
-  subscribeSyncLogs,
   subscribeTaskAuditLogs,
   subscribeTasks,
   subscribeWorkspaceSettings,
   syncAutomaticTatAlerts,
   syncSuperAdminProfile,
-  updateIncomingRequestStatus,
-  updateSyncLogRetry,
   updateTaskDoc,
   updateTeamMemberRole,
 } from './services/hooraService';
 import {
-  MS_FORMS_OFFICIAL_URL,
-  normalizeLaunchpadWebhookPayload,
-  normalizeMicrosoftFormsPayload,
-} from './services/integrationService';
+  deletePublicRequest,
+  fetchPublicRequestsList,
+  patchPublicRequest,
+} from './services/publicRequestApi';
 import {
   AppNotification,
-  IncomingAnalyticsRequest,
-  IntegrationSyncLog,
+  ExternalSource,
+  PublicRequestRecord,
   SelectableTeamRole,
   TaskAuditLog,
   TaskItem,
@@ -113,6 +105,10 @@ import {
   WorkspaceSettings,
   WorkspaceView,
 } from './types';
+import {
+  isGoogleSheetsPublicTask,
+  publicRequestToTaskItem,
+} from './utils/publicFormDefaults';
 import {
   computeStageCounts,
   DEFAULT_WORKSPACE_SETTINGS,
@@ -176,31 +172,25 @@ export default function App() {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<TaskAuditLog[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
-  const [incomingRequests, setIncomingRequests] = useState<IncomingAnalyticsRequest[]>([]);
-  const [syncLogs, setSyncLogs] = useState<IntegrationSyncLog[]>([]);
   const [workspaceSettings, setWorkspaceSettings] = useState<WorkspaceSettings>(
     DEFAULT_WORKSPACE_SETTINGS
   );
-  const [integrationStatus, setIntegrationStatus] =
-    useState<IntegrationStatusSummary>({
-      msFormsWebhookConfigured: false,
-      launchpadWebhookConfigured: false,
-      pendingCount: 0,
-      lastWebhookAtMs: 0,
-      lastWebhookStatus: 'idle',
-      lastWebhookError: '',
-    });
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [activeView, setActiveView] = useState<WorkspaceView>('tasks');
   const [selectedMemberId, setSelectedMemberId] = useState<string>('all');
   const [selectedType, setSelectedType] = useState<'all' | TaskType>('all');
   const [sourceFilter, setSourceFilter] = useState<
-    'all' | TaskSource | 'ext:microsoft_forms' | 'ext:hoora_launchpad'
+    'all' | TaskSource | 'ext:public_request_form'
   >('all');
   const [priorityFilter, setPriorityFilter] = useState<'all' | TaskPriority>('all');
   const [stageFilter, setStageFilter] = useState<TaskStageKey>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [publicRequests, setPublicRequests] = useState<PublicRequestRecord[]>([]);
+  const [publicSheetsConfigured, setPublicSheetsConfigured] = useState(false);
+  const [publicSheetsError, setPublicSheetsError] = useState<string | null>(null);
+  const [refreshingPublicSheets, setRefreshingPublicSheets] = useState(false);
+  const [activePublicRequestId, setActivePublicRequestId] = useState<string | null>(null);
 
   const cleanedLegacyRef = useRef(false);
   const migratedUrgentRef = useRef(false);
@@ -208,17 +198,12 @@ export default function App() {
   const checkedAcceptedInvitesRef = useRef<Set<string>>(new Set());
   const checkedTatAlertIdsRef = useRef<Set<string>>(new Set());
   const existingNotificationIdsRef = useRef<Set<string>>(new Set());
-  const syncingWebhookIdsRef = useRef<Set<string>>(new Set());
-  const tasksRef = useRef<TaskItem[]>([]);
-  tasksRef.current = tasks;
   const inviteTokenRef = useRef(inviteTokenFromUrl);
   inviteTokenRef.current = inviteTokenFromUrl;
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [taskModalOpen, setTaskModalOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<TaskItem | null>(null);
-  const [convertingRequest, setConvertingRequest] =
-    useState<IncomingAnalyticsRequest | null>(null);
   const [teamModalOpen, setTeamModalOpen] = useState(false);
   const [tatSettingsOpen, setTatSettingsOpen] = useState(false);
   const [improvementTask, setImprovementTask] = useState<TaskItem | null>(null);
@@ -271,8 +256,10 @@ export default function App() {
         setTasks([]);
         setAuditLogs([]);
         setNotifications([]);
-        setIncomingRequests([]);
-        setSyncLogs([]);
+        setPublicRequests([]);
+        setPublicSheetsConfigured(false);
+        setPublicSheetsError(null);
+        setActivePublicRequestId(null);
         setWorkspaceSettings(DEFAULT_WORKSPACE_SETTINGS);
         setAuthReady(true);
         return;
@@ -420,7 +407,7 @@ export default function App() {
 
   useEffect(() => {
     if (adminUser) return;
-    if (activeView === 'activity' || activeView === 'incoming') {
+    if (activeView === 'activity' || activeView === 'public_form') {
       setActiveView('tasks');
     }
     setTeamModalOpen(false);
@@ -446,9 +433,7 @@ export default function App() {
       setNotifications,
       onListenerError
     );
-    const unsubIncoming = subscribeIncomingRequests(adminUser, setIncomingRequests, onListenerError);
     const unsubSettings = subscribeWorkspaceSettings(setWorkspaceSettings, onListenerError);
-    const unsubSyncLogs = subscribeSyncLogs(adminUser, setSyncLogs, onListenerError);
     return () => {
       unsubMembers();
       unsubInvites();
@@ -456,11 +441,39 @@ export default function App() {
       unsubContacts();
       unsubAudit();
       unsubNotifs();
-      unsubIncoming();
       unsubSettings();
-      unsubSyncLogs();
     };
   }, [authReady, user, userLink, adminUser, currentMemberIdForSub]);
+
+  // Live Firebase fetch for Custom Public Request Form (latest 12 months only)
+  const refreshPublicRequests = React.useCallback(async () => {
+    if (!auth.currentUser || !userLink) return;
+    setRefreshingPublicSheets(true);
+    try {
+      const token = await auth.currentUser.getIdToken();
+      const res = await fetchPublicRequestsList(token);
+      setPublicSheetsConfigured(res.configured);
+      setPublicRequests(res.requests);
+      setPublicSheetsError(null);
+    } catch (err) {
+      setPublicSheetsError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to load public requests from Firebase.'
+      );
+    } finally {
+      setRefreshingPublicSheets(false);
+    }
+  }, [userLink]);
+
+  useEffect(() => {
+    if (!authReady || !user || !userLink) return;
+    void refreshPublicRequests();
+    const timer = window.setInterval(() => {
+      void refreshPublicRequests();
+    }, 45000);
+    return () => window.clearInterval(timer);
+  }, [authReady, user, userLink, refreshPublicRequests]);
 
   // Safe one-time cleanup removing legacy hardcoded demo profiles while preserving historical tasks & audit logs
   useEffect(() => {
@@ -575,287 +588,46 @@ export default function App() {
     };
   }, [enrichedMembers, userLink, user, adminUser, adminMemberId, effectiveRole]);
 
-  // Live Admin bridge syncing Microsoft Forms & Hoora Launchpad webhook submissions into Firestore
-  useEffect(() => {
-    if (!authReady || !user || !userLink || !adminUser) return;
+  // Merge Firestore internal tasks with live Google Sheets public requests (zero Firestore duplication)
+  const publicSheetTaskItems = useMemo(
+    () => publicRequests.map(publicRequestToTaskItem),
+    [publicRequests]
+  );
 
-    let cancelled = false;
-    let streamController: AbortController | null = null;
-    let reconnectTimer: number | null = null;
-    let codeOffset = 0;
+  const allCombinedTasks = useMemo(
+    () => [...publicSheetTaskItems, ...tasks],
+    [publicSheetTaskItems, tasks]
+  );
 
-    const computeNextCode = () => {
-      const nums = tasksRef.current
-        .map((t) => Number(t.taskCode.replace(/\D/g, '')))
-        .filter((n) => !Number.isNaN(n) && n > 0);
-      const next = (nums.length ? Math.max(...nums) + 1 : 101) + codeOffset;
-      codeOffset += 1;
-      return `HR-${next}`;
-    };
-
-    const refreshStatus = async (token: string) => {
-      try {
-        const resp = await fetch('/api/integrations/status', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!resp.ok || cancelled) return;
-        const ct = resp.headers.get('content-type') || '';
-        if (!ct.includes('application/json')) return;
-        const data = (await resp.json()) as IntegrationStatusSummary;
-        setIntegrationStatus(data);
-      } catch {
-        // Ignore transient status fetch failure
-      }
-    };
-
-    const ackIds = async (token: string, ids: string[]) => {
-      if (ids.length === 0) return;
-      try {
-        await fetch('/api/webhooks/ack', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ acknowledgedIds: ids }),
-        });
-      } catch {
-        // Will be retried on next pending check
-      }
-    };
-
-    const ingestItem = async (
-      item: {
-        sourceSystem: 'microsoft_forms' | 'hoora_launchpad';
-        externalTicketId: string;
-        title: string;
-        description: string;
-        requesterName: string;
-        requesterTeam: string;
-        priority: TaskPriority;
-        taskType: TaskType;
-        tatLabel: string;
-        tatDeadlineMs: number;
-        submittedAtMs: number;
-        externalUrl: string;
-        submittedResponseSummary: string;
-        rawPayloadSnapshot: string;
-      }
-    ): Promise<boolean> => {
-      const key = String(item.externalTicketId || '').trim().toLowerCase();
-      if (!key || syncingWebhookIdsRef.current.has(key)) return false;
-      syncingWebhookIdsRef.current.add(key);
-
-      try {
-        if (item.sourceSystem === 'microsoft_forms') {
-          const res = await createUnassignedTaskFromExternal({
-            taskCode: computeNextCode(),
-            externalTicketId: item.externalTicketId,
-            externalSource: 'microsoft_forms',
-            title: item.title,
-            description: item.description,
-            taskType: item.taskType,
-            priority: item.priority,
-            tatLabel: item.tatLabel,
-            tatDeadlineMs: item.tatDeadlineMs,
-            submittedAtMs: item.submittedAtMs,
-            externalUrl: item.externalUrl,
-            requesterName: item.requesterName,
-            requesterTeam: item.requesterTeam,
-            submittedResponseSummary: item.submittedResponseSummary,
-            actorUid: user.uid,
-            actorMemberId: currentMemberIdForSub || SUPER_ADMIN_MEMBER_ID,
-            actorName: userLink.displayName || user.displayName || 'Admin',
-            actorRole: effectiveRole,
-          });
-          await recordSyncLog({
-            sourceSystem: 'microsoft_forms',
-            direction: 'forms_sync',
-            status: res.deduplicated ? 'partial' : 'success',
-            processedCount: res.deduplicated ? 0 : 1,
-            duplicateCount: res.deduplicated ? 1 : 0,
-            errorMessage: res.deduplicated
-              ? `Deduplicated existing submission ${item.externalTicketId}`
-              : '',
-            payloadSnapshot: item.rawPayloadSnapshot || JSON.stringify(item),
-            actorUid: user.uid,
-            actorName: userLink.displayName || user.displayName || 'Admin',
-          });
-          if (!res.deduplicated) {
-            showNotice(`New Microsoft Forms request synced to All Tasks: ${item.title}`);
-          }
-          return true;
-        }
-
-        const created = await createIncomingRequest({
-          externalTicketId: item.externalTicketId,
-          sourceSystem: 'hoora_launchpad',
-          title: item.title,
-          description: item.description,
-          requesterName: item.requesterName,
-          requesterTeam: item.requesterTeam,
-          priority: item.priority,
-          ticketUrl: item.externalUrl,
-          suggestedTaskType: item.taskType,
-          suggestedTatLabel: item.tatLabel,
-          createdByUid: user.uid,
-        });
-        await recordSyncLog({
-          sourceSystem: 'hoora_launchpad',
-          direction: 'inbound_webhook',
-          status: created.deduplicated ? 'partial' : 'success',
-          processedCount: created.deduplicated ? 0 : 1,
-          duplicateCount: created.deduplicated ? 1 : 0,
-          errorMessage: created.deduplicated
-            ? `Deduplicated existing ticket ${item.externalTicketId}`
-            : '',
-          payloadSnapshot: item.rawPayloadSnapshot || JSON.stringify(item),
-          actorUid: user.uid,
-          actorName: userLink.displayName || user.displayName || 'Admin',
-        });
-        if (!created.deduplicated) {
-          showNotice(`New Launchpad request queued: ${item.externalTicketId}`);
-        }
-        return true;
-      } catch (err) {
-        syncingWebhookIdsRef.current.delete(key);
-        await recordSyncLog({
-          sourceSystem: item.sourceSystem,
-          direction:
-            item.sourceSystem === 'microsoft_forms'
-              ? 'forms_sync'
-              : 'inbound_webhook',
-          status: 'failed',
-          processedCount: 0,
-          duplicateCount: 0,
-          errorMessage:
-            err instanceof Error ? err.message : 'Failed to sync webhook item.',
-          payloadSnapshot: item.rawPayloadSnapshot || JSON.stringify(item),
-          actorUid: user.uid,
-          actorName: userLink.displayName || user.displayName || 'Admin',
-        });
-        return false;
-      }
-    };
-
-    const syncPendingAndConnectStream = async () => {
-      let nextDelayMs = 5000;
-      try {
-        const token = await user.getIdToken();
-        if (cancelled) return;
-
-        await refreshStatus(token);
-
-        const pendingResp = await fetch('/api/webhooks/pending', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        const pendingCt = pendingResp.headers.get('content-type') || '';
-        if (pendingResp.ok && pendingCt.includes('application/json') && !cancelled) {
-          const data = (await pendingResp.json()) as {
-            items?: Array<Parameters<typeof ingestItem>[0]>;
-          };
-          const acked: string[] = [];
-          for (const item of data.items || []) {
-            if (cancelled) break;
-            const ok = await ingestItem(item);
-            if (ok) acked.push(item.externalTicketId);
-          }
-          if (acked.length > 0) {
-            await ackIds(token, acked);
-            await refreshStatus(token);
-          }
-        }
-
-        if (cancelled) return;
-        streamController = new AbortController();
-        const streamResp = await fetch('/api/webhooks/stream', {
-          headers: { Authorization: `Bearer ${token}` },
-          signal: streamController.signal,
-        });
-        const streamCt = streamResp.headers.get('content-type') || '';
-        if (
-          !streamResp.ok ||
-          !streamResp.body ||
-          !streamCt.includes('text/event-stream')
-        ) {
-          nextDelayMs = 10000;
-        } else {
-          const reader = streamResp.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = '';
-
-          while (!cancelled) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const frames = buffer.split('\n\n');
-            buffer = frames.pop() || '';
-
-            for (const frame of frames) {
-              const lines = frame.split('\n');
-              let eventName = '';
-              const dataLines: string[] = [];
-              for (const line of lines) {
-                if (line.startsWith('event:')) {
-                  eventName = line.slice(6).trim();
-                } else if (line.startsWith('data:')) {
-                  dataLines.push(line.slice(5).trim());
-                }
-              }
-              if (eventName === 'webhook_submission' && dataLines.length > 0) {
-                try {
-                  const payload = JSON.parse(dataLines.join('\n')) as Parameters<
-                    typeof ingestItem
-                  >[0];
-                  const freshToken = await user.getIdToken();
-                  const ok = await ingestItem(payload);
-                  if (ok) {
-                    await ackIds(freshToken, [payload.externalTicketId]);
-                    await refreshStatus(freshToken);
-                  }
-                } catch {
-                  // Ignore malformed SSE event payload
-                }
-              }
-            }
-          }
-        }
-      } catch {
-        // Reconnect below if still active
-      }
-
-      if (!cancelled) {
-        reconnectTimer = window.setTimeout(() => {
-          void syncPendingAndConnectStream();
-        }, nextDelayMs);
-      }
-    };
-
-    void syncPendingAndConnectStream();
-
-    return () => {
-      cancelled = true;
-      streamController?.abort();
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
-      }
-    };
-  }, [authReady, user, userLink, adminUser, currentMemberIdForSub, effectiveRole]);
+  const activePublicRequestRecord = useMemo(
+    () =>
+      activePublicRequestId
+        ? publicRequests.find((r) => r.requestId === activePublicRequestId) || null
+        : null,
+    [publicRequests, activePublicRequestId]
+  );
 
   // Active official tasks assigned to operational resources ONLY
   const officialTasks = useMemo(() => {
+    return allCombinedTasks.filter(
+      (t) => isOfficialTask(t) && !managementIds.has(t.assigneeId)
+    );
+  }, [allCombinedTasks, managementIds]);
+
+  // Firestore-only official tasks for TAT Firestore notifications (never write public requests to Firestore)
+  const firestoreOfficialTasks = useMemo(() => {
     return tasks.filter(
       (t) => isOfficialTask(t) && !managementIds.has(t.assigneeId)
     );
   }, [tasks, managementIds]);
 
   useEffect(() => {
-    if (!authReady || !user || !userLink || isReadOnlyViewer || officialTasks.length === 0) {
+    if (!authReady || !user || !userLink || isReadOnlyViewer || firestoreOfficialTasks.length === 0) {
       return;
     }
     const runMonitor = () => {
       void syncAutomaticTatAlerts(
-        officialTasks,
+        firestoreOfficialTasks,
         workspaceSettings,
         currentMember.id,
         adminUser,
@@ -872,7 +644,7 @@ export default function App() {
     authReady,
     user,
     userLink,
-    officialTasks,
+    firestoreOfficialTasks,
     workspaceSettings,
     currentMember.id,
     adminUser,
@@ -892,7 +664,7 @@ export default function App() {
 
   // Single scoped task pool respecting role visibility & excluding management accounts
   const visibleTasksPool = useMemo(() => {
-    return tasks.filter((t) => {
+    return allCombinedTasks.filter((t) => {
       const effectiveAssignee = t.assigneeId || t.intendedAssigneeId;
       if (effectiveAssignee && managementIds.has(effectiveAssignee)) {
         return false;
@@ -910,7 +682,7 @@ export default function App() {
       if (selectedType !== 'all' && t.taskType !== selectedType) return false;
       return true;
     });
-  }, [tasks, managementIds, canViewAll, user?.uid, selectedMemberId, selectedType]);
+  }, [allCombinedTasks, managementIds, canViewAll, user?.uid, selectedMemberId, selectedType]);
 
   const pendingApprovalCount = useMemo(() => {
     return tasks.filter((t) => {
@@ -919,11 +691,6 @@ export default function App() {
       return t.requestedByUid === user?.uid || t.createdByUid === user?.uid;
     }).length;
   }, [tasks, canViewAll, user?.uid]);
-
-  const incomingNewCount = useMemo(
-    () => incomingRequests.filter((r) => r.status === 'new').length,
-    [incomingRequests]
-  );
 
   const stageCounts = useMemo(
     () => computeStageCounts(visibleTasksPool, nowMs),
@@ -935,11 +702,9 @@ export default function App() {
 
     const list = visibleTasksPool.filter((t) => {
       if (sourceFilter !== 'all') {
-        if (sourceFilter === 'ext:microsoft_forms') {
-          if (t.externalSource !== 'microsoft_forms') return false;
-        } else if (sourceFilter === 'ext:hoora_launchpad') {
-          if (t.externalSource !== 'hoora_launchpad') return false;
-        } else if (t.source !== sourceFilter) {
+        if (sourceFilter === 'ext:public_request_form') {
+          if (t.externalSource !== 'public_request_form') return false;
+        } else if (t.source !== sourceFilter || t.externalSource === 'public_request_form') {
           return false;
         }
       }
@@ -971,7 +736,9 @@ export default function App() {
         t.updateNote.toLowerCase().includes(q) ||
         t.description.toLowerCase().includes(q) ||
         (t.requesterName || '').toLowerCase().includes(q) ||
+        (t.requesterEmail || '').toLowerCase().includes(q) ||
         (t.requesterTeam || '').toLowerCase().includes(q) ||
+        (t.requestCategory || '').toLowerCase().includes(q) ||
         (t.externalTicketId || '').toLowerCase().includes(q) ||
         externalLabel.toLowerCase().includes(q)
       );
@@ -1102,9 +869,34 @@ export default function App() {
     return `HR-${next}`;
   };
 
+  const handleUpdatePublicRequest = async (
+    requestId: string,
+    payload: Parameters<typeof patchPublicRequest>[2]
+  ) => {
+    if (!user) return;
+    const token = await user.getIdToken();
+    await patchPublicRequest(token, requestId, payload);
+    await refreshPublicRequests();
+  };
+
   const handleStatusChange = async (task: TaskItem, nextStatus: TaskStatus) => {
     if (isReadOnlyViewer || task.status === nextStatus || !user) return;
     const completedAtMs = nextStatus === 'completed' ? Date.now() : 0;
+
+    if (isGoogleSheetsPublicTask(task) && task.publicRequestData) {
+      try {
+        await handleUpdatePublicRequest(task.publicRequestData.requestId, {
+          status: nextStatus,
+          completedAtMs,
+          expectedLastUpdatedMs: task.publicRequestData.lastUpdatedMs,
+        });
+        showNotice(`Updated status in Firebase (${nextStatus.replace('_', ' ')}).`);
+      } catch (err) {
+        showError(err, 'Unable to update status in Firebase.');
+      }
+      return;
+    }
+
     try {
       await updateTaskDoc(
         task.id,
@@ -1155,7 +947,7 @@ export default function App() {
     updateNote: string;
     externalTicketId?: string;
     externalUrl?: string;
-    externalSource?: 'none' | 'microsoft_forms' | 'google_sheets' | 'hoora_launchpad';
+    externalSource?: ExternalSource;
   }) => {
     if (isReadOnlyViewer || !user) return;
     const assignee =
@@ -1228,21 +1020,8 @@ export default function App() {
           updateNote: data.updateNote,
           externalSource: data.externalSource,
           externalTicketId: data.externalTicketId,
-          externalUrl:
-            data.externalUrl ||
-            (data.externalSource === 'microsoft_forms'
-              ? MS_FORMS_OFFICIAL_URL
-              : undefined),
+          externalUrl: data.externalUrl,
         });
-
-        if (convertingRequest) {
-          await updateIncomingRequestStatus(
-            convertingRequest.id,
-            'converted',
-            result.taskId
-          );
-          setConvertingRequest(null);
-        }
 
         if (result.requiresApproval) {
           showNotice(
@@ -1271,6 +1050,23 @@ export default function App() {
       showError(new Error('Selected member is not an active operational resource.'), 'Unable to assign task.');
       return;
     }
+
+    if (isGoogleSheetsPublicTask(task) && task.publicRequestData) {
+      try {
+        await handleUpdatePublicRequest(task.publicRequestData.requestId, {
+          assignedToId: assignee.id,
+          assignedToName: assignee.name,
+          assignmentDateMs: Date.now(),
+          status: 'allotted',
+          expectedLastUpdatedMs: task.publicRequestData.lastUpdatedMs,
+        });
+        showNotice(`Assigned ${task.taskCode} to ${assignee.name} in Firebase.`);
+      } catch (err) {
+        showError(err, 'Unable to assign public request in Firebase.');
+      }
+      return;
+    }
+
     try {
       await assignUnassignedTask(task, assignee, {
         uid: user.uid,
@@ -1286,6 +1082,23 @@ export default function App() {
 
   const handleSelfAssignTask = async (task: TaskItem) => {
     if (isReadOnlyViewer || !user) return;
+
+    if (isGoogleSheetsPublicTask(task) && task.publicRequestData) {
+      try {
+        await handleUpdatePublicRequest(task.publicRequestData.requestId, {
+          assignedToId: currentMember.id,
+          assignedToName: currentMember.name,
+          assignmentDateMs: Date.now(),
+          status: 'allotted',
+          expectedLastUpdatedMs: task.publicRequestData.lastUpdatedMs,
+        });
+        showNotice(`You self-assigned ${task.taskCode} in Firebase.`);
+      } catch (err) {
+        showError(err, 'Unable to self-assign public request.');
+      }
+      return;
+    }
+
     try {
       await selfAssignUnassignedTask(task, currentMember, user);
       showNotice(`You self-assigned ${task.taskCode}.`);
@@ -1329,8 +1142,8 @@ export default function App() {
             ? canViewAll
               ? 'Pending Approvals'
               : 'Approval Queue'
-            : activeView === 'incoming'
-              ? 'Incoming Requests'
+            : activeView === 'public_form'
+              ? 'Public Request Form'
               : activeView === 'reports'
                 ? 'Performance Report'
                 : activeView === 'activity'
@@ -1371,7 +1184,6 @@ export default function App() {
         currentUserPhotoUrl={user.photoURL}
         currentRole={effectiveRole}
         pendingApprovalCount={pendingApprovalCount}
-        incomingRequestCount={incomingNewCount}
         onOpenTeamModal={() => {
           if (adminUser) setTeamModalOpen(true);
         }}
@@ -1476,7 +1288,6 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setEditingTask(null);
-                  setConvertingRequest(null);
                   setTaskModalOpen(true);
                 }}
                 className="inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-2 text-sm font-semibold text-slate-950 bg-yellow-400 hover:bg-yellow-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -1518,7 +1329,7 @@ export default function App() {
 
           {activeView !== 'reports' &&
             activeView !== 'approvals' &&
-            activeView !== 'incoming' &&
+            activeView !== 'public_form' &&
             activeView !== 'calendar' &&
             activeView !== 'activity' && (
               <SummaryStrip
@@ -1584,23 +1395,33 @@ export default function App() {
                     value={sourceFilter}
                     onChange={(e) =>
                       setSourceFilter(
-                        e.target.value as
-                          | 'all'
-                          | TaskSource
-                          | 'ext:microsoft_forms'
-                          | 'ext:hoora_launchpad'
+                        e.target.value as 'all' | TaskSource | 'ext:public_request_form'
                       )
                     }
                     aria-label="Filter by task source"
                     className="px-2.5 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md text-slate-700 dark:text-slate-200 focus:border-yellow-500 focus:outline-none"
                   >
                     <option value="all">All Sources</option>
-                    <option value="ext:microsoft_forms">Microsoft Form</option>
-                    <option value="ext:hoora_launchpad">Hoora Launchpad</option>
+                    <option value="ext:public_request_form">Public Request Form</option>
                     <option value="allotted">Allotted by Admin</option>
                     <option value="direct_team">Direct from Other Team</option>
                     <option value="self_initiative">Self Initiative</option>
                   </select>
+
+                  {publicSheetsConfigured && (
+                    <button
+                      type="button"
+                      disabled={refreshingPublicSheets}
+                      onClick={() => void refreshPublicRequests()}
+                      title="Refresh latest Public Request Form submissions (12-month window)"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${refreshingPublicSheets ? 'animate-spin' : ''}`}
+                      />
+                      <span className="hidden sm:inline">Refresh</span>
+                    </button>
+                  )}
 
                   {hasActiveFilters && (
                     <button
@@ -1628,6 +1449,19 @@ export default function App() {
                 onChangeStatus={handleStatusChange}
                 onUpdateNote={async (taskId, note) => {
                   if (isReadOnlyViewer) return;
+                  const target = allCombinedTasks.find((t) => t.id === taskId);
+                  if (target && isGoogleSheetsPublicTask(target) && target.publicRequestData) {
+                    try {
+                      await handleUpdatePublicRequest(target.publicRequestData.requestId, {
+                        updateNote: note,
+                        expectedLastUpdatedMs: target.publicRequestData.lastUpdatedMs,
+                      });
+                      showNotice('Progress note saved to Firebase.');
+                    } catch (err) {
+                      showError(err, 'Unable to save progress note to Firebase.');
+                    }
+                    return;
+                  }
                   try {
                     await updateTaskDoc(taskId, { updateNote: note });
                     showNotice('Progress note saved.');
@@ -1637,12 +1471,38 @@ export default function App() {
                 }}
                 onEditTask={(task) => {
                   if (isReadOnlyViewer) return;
+                  if (isGoogleSheetsPublicTask(task) && task.publicRequestData) {
+                    setActivePublicRequestId(task.publicRequestData.requestId);
+                    return;
+                  }
                   setEditingTask(task);
-                  setConvertingRequest(null);
                   setTaskModalOpen(true);
+                }}
+                onOpenPublicRequest={(task) => {
+                  if (task.publicRequestData) {
+                    setActivePublicRequestId(task.publicRequestData.requestId);
+                  }
                 }}
                 onDeleteTask={async (taskId) => {
                   if (isReadOnlyViewer) return;
+                  const target = allCombinedTasks.find((t) => t.id === taskId);
+                  if (target && isGoogleSheetsPublicTask(target) && target.publicRequestData) {
+                    if (!adminUser) {
+                      showNotice('Only Super Admin can delete Public Request Form submissions.');
+                      return;
+                    }
+                    try {
+                      const token = await user.getIdToken();
+                      const reqId = target.publicRequestData.requestId;
+                      await deletePublicRequest(token, reqId);
+                      setPublicRequests((prev) => prev.filter((r) => r.requestId !== reqId));
+                      if (activePublicRequestId === reqId) setActivePublicRequestId(null);
+                      showNotice(`Deleted ${reqId} permanently from Firebase.`);
+                    } catch (err) {
+                      showError(err, 'Unable to delete public request from Firebase.');
+                    }
+                    return;
+                  }
                   try {
                     await deleteTaskDoc(taskId);
                     showNotice('Task deleted.');
@@ -1651,13 +1511,17 @@ export default function App() {
                   }
                 }}
                 onOpenImprovement={(task) => {
-                  if (!isReadOnlyViewer) setImprovementTask(task);
+                  if (isReadOnlyViewer) return;
+                  if (isGoogleSheetsPublicTask(task) && task.publicRequestData) {
+                    setActivePublicRequestId(task.publicRequestData.requestId);
+                    return;
+                  }
+                  setImprovementTask(task);
                 }}
                 onOpenAudit={(task) => setAuditTask(task)}
                 onCreateTask={() => {
                   if (isReadOnlyViewer) return;
                   setEditingTask(null);
-                  setConvertingRequest(null);
                   setTaskModalOpen(true);
                 }}
                 onAssignUnassignedTask={adminUser ? handleQuickAssignTask : undefined}
@@ -1706,7 +1570,6 @@ export default function App() {
                     task.approvalStatus !== 'approved');
                 if (canEdit) {
                   setEditingTask(task);
-                  setConvertingRequest(null);
                   setTaskModalOpen(true);
                 } else if (adminUser) {
                   setAuditTask(task);
@@ -1759,178 +1622,23 @@ export default function App() {
             />
           )}
 
-          {adminUser && activeView === 'incoming' && (
-            <IncomingRequests
-              requests={incomingRequests}
-              syncLogs={syncLogs}
-              tasks={tasks}
-              members={operationalMembers}
-              currentMember={operationalMembers[0] || currentMember}
-              isAdmin={adminUser}
-              readOnly={isReadOnlyViewer}
-              integrationStatus={integrationStatus}
-              onCreateIncomingRequest={async (payload) => {
-                if (isReadOnlyViewer) {
-                  throw new Error('Read-only accounts cannot create incoming requests.');
-                }
-                const res = await createIncomingRequest({
-                  ...payload,
-                  createdByUid: user.uid,
-                });
-                if (!res.deduplicated) {
-                  showNotice(`Queued incoming ticket ${payload.externalTicketId}.`);
-                }
-                return res;
-              }}
-              onViewMsFormsInAllTasks={() => {
+          {adminUser && activeView === 'public_form' && (
+            <PublicRequestFormAdmin
+              getIdToken={() => user.getIdToken()}
+              syncedRequestCount={publicRequests.length}
+              requests={publicRequests}
+              sheetsError={publicSheetsError}
+              onRefreshRequests={refreshPublicRequests}
+              onViewInAllTasks={() => {
                 setSelectedMemberId('all');
                 setSelectedType('all');
                 setPriorityFilter('all');
                 setStageFilter('all');
-                setSourceFilter('ext:microsoft_forms');
+                setSourceFilter('ext:public_request_form');
                 setActiveView('tasks');
               }}
-              onConvertRequestToTask={(req) => {
-                if (isReadOnlyViewer) return;
-                setEditingTask(null);
-                setConvertingRequest(req);
-                setTaskModalOpen(true);
-              }}
-              onDismissRequest={async (requestId) => {
-                if (isReadOnlyViewer) return;
-                try {
-                  await updateIncomingRequestStatus(requestId, 'dismissed');
-                  showNotice('Incoming request dismissed.');
-                } catch (err) {
-                  showError(err, 'Unable to dismiss incoming request.');
-                }
-              }}
-              onRecordSyncLog={async (input) => {
-                if (isReadOnlyViewer) return;
-                await recordSyncLog({
-                  ...input,
-                  actorUid: user.uid,
-                  actorName: currentMember.name,
-                });
-              }}
-              onRetrySyncLog={async (log) => {
-                if (isReadOnlyViewer) return;
-                try {
-                  if (log.sourceSystem === 'hoora_launchpad') {
-                    const parsed = normalizeLaunchpadWebhookPayload(
-                      log.payloadSnapshot,
-                      incomingRequests,
-                      tasks
-                    );
-                    if (!parsed.ok) {
-                      const errMsg = 'error' in parsed ? parsed.error : 'Invalid payload.';
-                      await updateSyncLogRetry(log, {
-                        status: 'failed',
-                        processedCount: 0,
-                        duplicateCount: 0,
-                        errorMessage: errMsg,
-                      });
-                      showError(new Error(errMsg), 'Retry failed.');
-                      return;
-                    }
-                    if (parsed.duplicateReason) {
-                      await updateSyncLogRetry(log, {
-                        status: 'partial',
-                        processedCount: 0,
-                        duplicateCount: 1,
-                        errorMessage: parsed.duplicateReason,
-                      });
-                      showNotice(parsed.duplicateReason);
-                      return;
-                    }
-                    const created = await createIncomingRequest({
-                      ...parsed.ticket,
-                      createdByUid: user.uid,
-                    });
-                    await updateSyncLogRetry(log, {
-                      status: created.deduplicated ? 'partial' : 'success',
-                      processedCount: created.deduplicated ? 0 : 1,
-                      duplicateCount: created.deduplicated ? 1 : 0,
-                      errorMessage: created.deduplicated
-                        ? `Deduplicated existing ticket ${parsed.ticket.externalTicketId}`
-                        : '',
-                    });
-                    showNotice(
-                      created.deduplicated
-                        ? `Deduplicated ${parsed.ticket.externalTicketId}.`
-                        : `Retried and queued ${parsed.ticket.externalTicketId}.`
-                    );
-                  } else if (log.sourceSystem === 'microsoft_forms') {
-                    const parsed = normalizeMicrosoftFormsPayload(
-                      log.payloadSnapshot,
-                      tasks
-                    );
-                    if (!parsed.ok) {
-                      const errMsg = 'error' in parsed ? parsed.error : 'Invalid form payload.';
-                      await updateSyncLogRetry(log, {
-                        status: 'failed',
-                        processedCount: 0,
-                        duplicateCount: 0,
-                        errorMessage: errMsg,
-                      });
-                      showError(new Error(errMsg), 'Retry failed.');
-                      return;
-                    }
-                    if (parsed.duplicateReason) {
-                      await updateSyncLogRetry(log, {
-                        status: 'partial',
-                        processedCount: 0,
-                        duplicateCount: 1,
-                        errorMessage: parsed.duplicateReason,
-                      });
-                      showNotice(parsed.duplicateReason);
-                      return;
-                    }
-                    const res = await createUnassignedTaskFromExternal({
-                      taskCode: nextTaskCode(),
-                      externalTicketId: parsed.task.externalTicketId,
-                      externalSource: 'microsoft_forms',
-                      title: parsed.task.title,
-                      description: parsed.task.description,
-                      taskType: parsed.task.taskType,
-                      priority: parsed.task.priority,
-                      tatLabel: parsed.task.tatLabel,
-                      tatDeadlineMs: parsed.task.tatDeadlineMs,
-                      submittedAtMs: parsed.task.submittedAtMs,
-                      externalUrl: parsed.task.externalUrl,
-                      requesterName: parsed.task.requesterName,
-                      requesterTeam: parsed.task.requesterTeam,
-                      submittedResponseSummary: parsed.task.submittedResponseSummary,
-                      actorUid: user.uid,
-                      actorMemberId: currentMember.id,
-                      actorName: currentMember.name,
-                      actorRole: effectiveRole,
-                    });
-                    await updateSyncLogRetry(log, {
-                      status: res.deduplicated ? 'partial' : 'success',
-                      processedCount: res.deduplicated ? 0 : 1,
-                      duplicateCount: res.deduplicated ? 1 : 0,
-                      errorMessage: res.deduplicated
-                        ? `Deduplicated existing submission ${parsed.task.externalTicketId}`
-                        : '',
-                    });
-                    showNotice(
-                      res.deduplicated
-                        ? `Deduplicated ${parsed.task.externalTicketId}.`
-                        : `Retried and synced ${parsed.task.externalTicketId} to All Tasks.`
-                    );
-                  }
-                } catch (err) {
-                  await updateSyncLogRetry(log, {
-                    status: 'failed',
-                    processedCount: 0,
-                    duplicateCount: 0,
-                    errorMessage:
-                      err instanceof Error ? err.message : 'Retry sync failed.',
-                  });
-                  showError(err, 'Retry sync failed.');
-                }
-              }}
+              onNotice={showNotice}
+              onError={showError}
             />
           )}
 
@@ -2044,32 +1752,13 @@ export default function App() {
       <TaskModal
         isOpen={taskModalOpen}
         editingTask={editingTask}
-        prefillData={
-          convertingRequest
-            ? {
-                title: convertingRequest.title,
-                description: convertingRequest.description,
-                taskType: convertingRequest.suggestedTaskType,
-                priority: convertingRequest.priority,
-                tatLabel: convertingRequest.suggestedTatLabel,
-                externalTicketId: convertingRequest.externalTicketId,
-                externalUrl: convertingRequest.ticketUrl,
-                externalSource:
-                  convertingRequest.sourceSystem === 'microsoft_forms'
-                    ? 'microsoft_forms'
-                    : convertingRequest.sourceSystem === 'google_sheets'
-                      ? 'google_sheets'
-                      : 'hoora_launchpad',
-              }
-            : null
-        }
+        prefillData={null}
         members={operationalMembers}
         isAdmin={adminUser}
         currentMember={currentMember}
         onClose={() => {
           setTaskModalOpen(false);
           setEditingTask(null);
-          setConvertingRequest(null);
         }}
         onSave={handleSaveTask}
       />
@@ -2189,6 +1878,29 @@ export default function App() {
           onClose={() => setAuditTask(null)}
         />
       )}
+
+      <PublicRequestDetailModal
+        record={activePublicRequestRecord}
+        members={operationalMembers}
+        currentMember={currentMember}
+        isAdmin={adminUser}
+        readOnly={isReadOnlyViewer}
+        onClose={() => setActivePublicRequestId(null)}
+        onSaveUpdate={async (requestId, payload) => {
+          await handleUpdatePublicRequest(requestId, payload);
+          showNotice(`Saved ${requestId} to Firebase.`);
+        }}
+        onDelete={
+          adminUser
+            ? async (requestId) => {
+                const token = await user.getIdToken();
+                await deletePublicRequest(token, requestId);
+                setPublicRequests((prev) => prev.filter((r) => r.requestId !== requestId));
+                showNotice(`Deleted ${requestId} permanently from Firebase.`);
+              }
+            : undefined
+        }
+      />
     </div>
   );
 }

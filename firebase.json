@@ -1,0 +1,15 @@
+{
+  "firestore": {
+    "database": "ai-studio-hooratechnologie-ae8b4f1b-fbae-4917-a068-b24a3625754e",
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "functions": [
+    {
+      "source": "functions",
+      "codebase": "default",
+      "runtime": "nodejs20",
+      "predeploy": ["npm --prefix \"$RESOURCE_DIR\" run build"]
+    }
+  ]
+}

@@ -1,0 +1,86 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "publicRequests",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "workspaceId", "order": "ASCENDING" },
+        { "fieldPath": "submittedAtMs", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "publicRequests",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "workspaceId", "order": "ASCENDING" },
+        { "fieldPath": "submittedAtMs", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "publicRequestIdempotency",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "workspaceId", "order": "ASCENDING" },
+        { "fieldPath": "submittedAtMs", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "retentionAuditLogs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "workspaceId", "order": "ASCENDING" },
+        { "fieldPath": "runAtMs", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "retentionAuditLogs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "workspaceId", "order": "ASCENDING" },
+        { "fieldPath": "runAtMs", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "notifications",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "workspaceId", "order": "ASCENDING" },
+        { "fieldPath": "taskId", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "taskAuditLogs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "workspaceId", "order": "ASCENDING" },
+        { "fieldPath": "taskId", "order": "ASCENDING" }
+      ]
+    }
+  ],
+  "fieldOverrides": [
+    {
+      "collectionGroup": "publicRequests",
+      "fieldPath": "retentionDeleteAt",
+      "ttl": true,
+      "indexes": []
+    },
+    {
+      "collectionGroup": "comments",
+      "fieldPath": "retentionDeleteAt",
+      "ttl": true,
+      "indexes": []
+    },
+    {
+      "collectionGroup": "publicRequestIdempotency",
+      "fieldPath": "retentionDeleteAt",
+      "ttl": true,
+      "indexes": []
+    },
+    {
+      "collectionGroup": "retentionAuditLogs",
+      "fieldPath": "retentionDeleteAt",
+      "ttl": true,
+      "indexes": []
+    }
+  ]
+}

@@ -877,5 +877,37 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
       allow delete: if isValidId(logId) && isAdmin();
     }
+
+    // Published Public Request Form Schema (written strictly via server Admin SDK)
+    match /publicFormConfig/{configId} {
+      allow get: if isValidId(configId) && configId == 'published' && isAdmin();
+      allow list, create, update, delete: if false;
+    }
+
+    // Public Request Form Responses (stored exclusively in Firebase; server-only writes and 365-day automated deletion)
+    match /publicRequests/{requestId} {
+      allow get: if isValidId(requestId) && isAdmin() && (resource == null || existing().workspaceId == 'hoora-tech');
+      allow list: if isAdmin() && resource.data.workspaceId == 'hoora-tech';
+      allow create, update, delete: if false;
+
+      // Linked internal comments (deleted automatically with parent after 365 days; no frontend delete)
+      match /comments/{commentId} {
+        allow get: if isValidId(requestId) && isValidId(commentId) && isAdmin() && (resource == null || existing().requestId == requestId);
+        allow list: if isAdmin() && resource.data.workspaceId == 'hoora-tech' && resource.data.requestId == requestId;
+        allow create, update, delete: if false;
+      }
+    }
+
+    // Server-Only Duplicate Submission Idempotency Markers (auto-cleaned after 365 days)
+    match /publicRequestIdempotency/{keyHash} {
+      allow read, write: if false;
+    }
+
+    // Admin-Readable Retention Policy Execution Audit Logs (server-only writes/cleanup)
+    match /retentionAuditLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin() && (resource == null || existing().workspaceId == 'hoora-tech');
+      allow list: if isAdmin() && resource.data.workspaceId == 'hoora-tech';
+      allow create, update, delete: if false;
+    }
   }
 }

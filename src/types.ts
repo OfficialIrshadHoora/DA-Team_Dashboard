@@ -9,6 +9,7 @@ export type TaskSource = 'allotted' | 'direct_team' | 'self_initiative';
 export type TaskPriority = 'low' | 'medium' | 'high';
 
 export type TaskStatus =
+  | 'new_unassigned'
   | 'pending_approval'
   | 'approved'
   | 'allotted'
@@ -26,6 +27,7 @@ export type ApprovalStatus =
 
 export type ExternalSource =
   | 'none'
+  | 'public_request_form'
   | 'microsoft_forms'
   | 'hoora_launchpad'
   | 'google_sheets';
@@ -35,7 +37,7 @@ export type WorkspaceView =
   | 'daily'
   | 'calendar'
   | 'approvals'
-  | 'incoming'
+  | 'public_form'
   | 'reports'
   | 'activity'
   | 'team';
@@ -123,8 +125,12 @@ export interface TaskItem {
   externalTicketId: string;
   externalUrl: string;
   requesterName?: string;
+  requesterEmail?: string;
   requesterTeam?: string;
+  requestCategory?: string;
   submittedResponseSummary?: string;
+  isPublicSheetRecord?: boolean;
+  publicRequestData?: PublicRequestRecord;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -261,4 +267,112 @@ export interface PerformanceRow {
     regular: number;
     bigger: number;
   };
+}
+
+export type PublicFormFieldType =
+  | 'short_text'
+  | 'long_text'
+  | 'email'
+  | 'url'
+  | 'dropdown'
+  | 'multiple_choice'
+  | 'date';
+
+export interface PublicFormField {
+  id: string;
+  label: string;
+  type: PublicFormFieldType;
+  required: boolean;
+  options?: string[];
+  placeholder?: string;
+  order: number;
+  isDefault?: boolean;
+  sheetColumnHeader?: string;
+}
+
+export interface ArchivedPublicFormField extends PublicFormField {
+  removedAtMs: number;
+}
+
+export interface PublicFormConfig {
+  version: number;
+  updatedAtMs: number;
+  updatedByName: string;
+  fields: PublicFormField[];
+  archivedFields: ArchivedPublicFormField[];
+}
+
+export interface PublicRequestComment {
+  id: string;
+  authorName: string;
+  authorMemberId: string;
+  authorRole: UserRole;
+  text: string;
+  createdAtMs: number;
+}
+
+export interface PublicRequestRecord {
+  requestId: string;
+  submittedAtMs: number;
+  values: Record<string, string>;
+  fieldLabels?: Record<string, string>;
+  name: string;
+  email: string;
+  title: string;
+  requestingTeam: string;
+  requestCategory: string;
+  primaryUseCase: string;
+  relatedLink: string;
+  description: string;
+  source: 'Public Request Form';
+  status: TaskStatus;
+  priority: TaskPriority;
+  assignedToId: string;
+  assignedToName: string;
+  assignmentDateMs: number;
+  lastUpdatedMs: number;
+  internalInstructions: string;
+  internalComments: PublicRequestComment[];
+  updateNote: string;
+  delayReason: string;
+  improvementNote: string;
+  completedAtMs: number;
+  tatLabel: string;
+  tatDeadlineMs: number;
+}
+
+export interface RetentionCleanupSummary {
+  runId: string;
+  runAtMs: number;
+  triggeredBy: 'cloud_function_schedule' | 'server_schedule';
+  retentionDays: number;
+  cutoffMs: number;
+  deletedRequests: number;
+  deletedComments: number;
+  deletedIdempotencyKeys: number;
+  deletedNotifications: number;
+  deletedAuditLogs: number;
+  deletedRetentionLogs: number;
+  status: 'completed' | 'failed';
+  durationMs: number;
+  errorMessage?: string;
+}
+
+export interface RetentionStatusInfo {
+  retentionDays: number;
+  cutoffMs: number;
+  activeCount: number;
+  oldestSubmittedAtMs: number | null;
+  lastRun: RetentionCleanupSummary | null;
+}
+
+export interface PublicRequestConnectionStatus {
+  configured: boolean;
+  spreadsheetId?: string;
+  worksheetName?: string;
+  source: 'firebase' | 'unconfigured';
+  retentionDays?: number;
+  retention?: RetentionStatusInfo;
+  lastSyncedAtMs?: number;
+  lastError?: string;
 }
