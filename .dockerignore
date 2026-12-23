@@ -1,0 +1,13 @@
+node_modules
+dist
+server.js
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+*.log
+functions
+.aistudio
+coverage
+.DS_Store
