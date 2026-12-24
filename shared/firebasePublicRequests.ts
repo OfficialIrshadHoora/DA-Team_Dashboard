@@ -1,8 +1,14 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
-import { FieldValue, getFirestore, Timestamp } from 'firebase-admin/firestore';
+import { cert, getApp, getApps, initializeApp, type ServiceAccount } from 'firebase-admin/app';
+import {
+  FieldValue,
+  type Firestore,
+  getFirestore,
+  initializeFirestore,
+  Timestamp,
+} from 'firebase-admin/firestore';
 import type {
   PublicFormConfig,
   PublicRequestComment,
@@ -31,9 +37,126 @@ interface FirebaseAppletConfig {
   firestoreDatabaseId?: string;
 }
 
+let runtimeDefaults: FirebaseAppletConfig = {};
 let cachedConfig: FirebaseAppletConfig | null = null;
+let cachedDb: Firestore | null = null;
+let cachedDbKey = '';
+
+function getServerEnv(name: string): string {
+  try {
+    const netlifyGlobal = (
+      globalThis as { Netlify?: { env?: { get?: (k: string) => string | undefined } } }
+    ).Netlify;
+    const fromNetlify = netlifyGlobal?.env?.get?.(name);
+    if (typeof fromNetlify === 'string' && fromNetlify.trim()) {
+      return fromNetlify.trim();
+    }
+  } catch {
+    // Fallback to process.env
+  }
+  return String(process.env[name] || '').trim();
+}
+
+export function configureFirebaseAdminDefaults(defaults: FirebaseAppletConfig): void {
+  runtimeDefaults = {
+    projectId: (defaults.projectId || runtimeDefaults.projectId || '').trim(),
+    firestoreDatabaseId: (
+      defaults.firestoreDatabaseId ||
+      runtimeDefaults.firestoreDatabaseId ||
+      ''
+    ).trim(),
+  };
+  cachedConfig = null;
+}
+
+function normalizePrivateKey(raw: string): string {
+  let key = raw.trim();
+  if (
+    (key.startsWith('"') && key.endsWith('"')) ||
+    (key.startsWith("'") && key.endsWith("'"))
+  ) {
+    key = key.slice(1, -1);
+  }
+  return key.replace(/\\n/g, '\n').trim();
+}
+
+function loadServiceAccountFromEnv(): (ServiceAccount & { projectId?: string }) | null {
+  const rawJson = getServerEnv('FIREBASE_SERVICE_ACCOUNT_JSON');
+  if (rawJson) {
+    try {
+      const jsonText = rawJson.trim().startsWith('{')
+        ? rawJson.trim()
+        : Buffer.from(rawJson.trim(), 'base64').toString('utf8');
+      const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+      const clientEmail = String(parsed.client_email || parsed.clientEmail || '').trim();
+      const privateKey = normalizePrivateKey(
+        String(parsed.private_key || parsed.privateKey || '')
+      );
+      const projectId = String(parsed.project_id || parsed.projectId || '').trim();
+      if (clientEmail && privateKey.includes('BEGIN PRIVATE KEY')) {
+        return {
+          projectId: projectId || undefined,
+          clientEmail,
+          privateKey,
+        };
+      }
+    } catch {
+      // Malformed service account JSON — handled as missing credentials below
+    }
+  }
+
+  const clientEmail = getServerEnv('FIREBASE_CLIENT_EMAIL');
+  const rawPrivateKey = getServerEnv('FIREBASE_PRIVATE_KEY');
+  if (clientEmail && rawPrivateKey) {
+    const privateKey = normalizePrivateKey(rawPrivateKey);
+    if (privateKey.includes('BEGIN PRIVATE KEY')) {
+      return {
+        projectId: getServerEnv('FIREBASE_PROJECT_ID') || undefined,
+        clientEmail,
+        privateKey,
+      };
+    }
+  }
+
+  return null;
+}
+
+function isServerlessNonGcpRuntime(): boolean {
+  return Boolean(
+    getServerEnv('NETLIFY') ||
+      getServerEnv('AWS_LAMBDA_FUNCTION_NAME') ||
+      getServerEnv('AWS_EXECUTION_ENV') ||
+      getServerEnv('VERCEL')
+  );
+}
+
+export function hasServerFirestoreCredentials(): boolean {
+  if (loadServiceAccountFromEnv()) return true;
+  if (getServerEnv('GOOGLE_APPLICATION_CREDENTIALS')) return true;
+  if (isServerlessNonGcpRuntime()) return false;
+  return true;
+}
+
+export class MissingFirestoreCredentialsError extends Error {
+  constructor(message?: string) {
+    super(
+      message ||
+        'Server Firebase credentials are not configured. On Netlify, add FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY (or FIREBASE_SERVICE_ACCOUNT_JSON) for a service account with roles/datastore.user, or host the backend on Google Cloud Run.'
+    );
+    this.name = 'MissingFirestoreCredentialsError';
+  }
+}
+
 function loadFirebaseAppletConfig(): FirebaseAppletConfig {
   if (cachedConfig) return cachedConfig;
+
+  const envProjectId =
+    getServerEnv('FIREBASE_PROJECT_ID') ||
+    getServerEnv('GCLOUD_PROJECT') ||
+    getServerEnv('GOOGLE_CLOUD_PROJECT');
+  const envDatabaseId = getServerEnv('FIRESTORE_DATABASE_ID');
+
+  let fileConfig: FirebaseAppletConfig = {};
   const candidates = [
     path.resolve(process.cwd(), 'firebase-applet-config.json'),
     path.resolve(process.cwd(), '..', 'firebase-applet-config.json'),
@@ -41,28 +164,61 @@ function loadFirebaseAppletConfig(): FirebaseAppletConfig {
   for (const candidate of candidates) {
     try {
       if (fs.existsSync(candidate)) {
-        cachedConfig = JSON.parse(fs.readFileSync(candidate, 'utf8')) as FirebaseAppletConfig;
-        return cachedConfig;
+        fileConfig = JSON.parse(fs.readFileSync(candidate, 'utf8')) as FirebaseAppletConfig;
+        break;
       }
     } catch {
-      // Fall through to env vars
+      // Fall through to defaults/env vars
     }
   }
+
   cachedConfig = {
-    projectId: process.env.FIREBASE_PROJECT_ID || process.env.GCLOUD_PROJECT || '',
-    firestoreDatabaseId: process.env.FIRESTORE_DATABASE_ID || '',
+    projectId: (fileConfig.projectId || runtimeDefaults.projectId || envProjectId || '').trim(),
+    firestoreDatabaseId: (
+      fileConfig.firestoreDatabaseId ||
+      runtimeDefaults.firestoreDatabaseId ||
+      envDatabaseId ||
+      ''
+    ).trim(),
   };
   return cachedConfig;
 }
 
-export function getAdminFirestore() {
+export function getAdminFirestore(): Firestore {
+  if (!hasServerFirestoreCredentials()) {
+    throw new MissingFirestoreCredentialsError();
+  }
+
+  const serviceAccount = loadServiceAccountFromEnv();
   const cfg = loadFirebaseAppletConfig();
-  const projectId = (cfg.projectId || '').trim();
+  const projectId = (cfg.projectId || serviceAccount?.projectId || '').trim();
+  const dbId = (cfg.firestoreDatabaseId || '').trim();
+  const key = `${projectId}::${dbId || '(default)'}`;
+
+  if (cachedDb && cachedDbKey === key) {
+    return cachedDb;
+  }
+
   const app = getApps().length
     ? getApp()
-    : initializeApp(projectId ? { projectId } : undefined);
-  const dbId = (cfg.firestoreDatabaseId || '').trim();
-  return dbId && dbId !== '(default)' ? getFirestore(app, dbId) : getFirestore(app);
+    : initializeApp({
+        ...(serviceAccount ? { credential: cert(serviceAccount) } : {}),
+        ...(projectId ? { projectId } : {}),
+      });
+
+  let db: Firestore;
+  try {
+    db =
+      dbId && dbId !== '(default)'
+        ? initializeFirestore(app, { preferRest: true }, dbId)
+        : initializeFirestore(app, { preferRest: true });
+  } catch {
+    db = dbId && dbId !== '(default)' ? getFirestore(app, dbId) : getFirestore(app);
+  }
+
+  cachedDb = db;
+  cachedDbKey = key;
+  return db;
 }
 
 function hashIdempotencyKey(rawKey: string): string {
@@ -83,6 +239,7 @@ function makeDefaultConfig(): PublicFormConfig {
 }
 
 function isPermissionError(err: unknown): boolean {
+  if (err instanceof MissingFirestoreCredentialsError) return true;
   const msg = err instanceof Error ? err.message : String(err || '');
   return (
     msg.includes('PERMISSION_DENIED') ||
@@ -98,6 +255,13 @@ export function formatFirestoreBackendError(err: unknown): {
   error: string;
   iamRequired: boolean;
 } {
+  if (err instanceof MissingFirestoreCredentialsError) {
+    return {
+      status: 503,
+      iamRequired: true,
+      error: err.message,
+    };
+  }
   if (isPermissionError(err)) {
     return {
       status: 503,
@@ -147,13 +311,69 @@ export async function getFirestoreFormConfig(): Promise<PublicFormConfig | null>
 }
 
 export async function resolveFirestoreFormConfig(): Promise<PublicFormConfig> {
+  if (!hasServerFirestoreCredentials()) {
+    return makeDefaultConfig();
+  }
   try {
     const existing = await getFirestoreFormConfig();
     if (existing) return existing;
-  } catch {
-    // Fallback to default schema so the public form still renders cleanly
+  } catch (err) {
+    console.error(
+      '[resolveFirestoreFormConfig] Falling back to default form config:',
+      err instanceof Error ? err.message : String(err || 'unknown error')
+    );
   }
   return makeDefaultConfig();
+}
+
+/**
+ * Safely seeds the default 8-field form configuration ONLY when
+ * publicFormConfig/published does not already exist in Firestore.
+ * Uses atomic create() so an existing published configuration is never overwritten.
+ */
+export async function ensureDefaultFormConfigIfMissing(): Promise<{
+  created: boolean;
+  config: PublicFormConfig;
+}> {
+  const db = getAdminFirestore();
+  const docRef = db.collection(COLLECTION_CONFIG).doc(CONFIG_DOC_ID);
+  const snap = await docRef.get();
+  if (snap.exists) {
+    const existing = await getFirestoreFormConfig();
+    return { created: false, config: existing || makeDefaultConfig() };
+  }
+  const defaults = makeDefaultConfig();
+  const sanitizedFields = defaults.fields.map((f, idx) =>
+    stripUndefined({
+      id: f.id,
+      label: f.label,
+      type: f.type,
+      required: f.required,
+      options: f.options,
+      placeholder: f.placeholder,
+      order: idx,
+      isDefault: Boolean(f.isDefault),
+    })
+  );
+  try {
+    await docRef.create({
+      workspaceId: WORKSPACE_ID,
+      version: 1,
+      updatedAtMs: defaults.updatedAtMs,
+      updatedByName: 'System Default',
+      fields: sanitizedFields,
+      archivedFields: [],
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    return { created: true, config: defaults };
+  } catch (err) {
+    const code = (err as { code?: number | string })?.code;
+    if (code === 6 || String(code) === 'ALREADY_EXISTS') {
+      const existing = await getFirestoreFormConfig();
+      return { created: false, config: existing || defaults };
+    }
+    throw err;
+  }
 }
 
 export async function saveFirestoreFormConfig(config: PublicFormConfig): Promise<void> {

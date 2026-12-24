@@ -64,12 +64,32 @@ var DEFAULT_USE_CASE_OPTIONS = [
 ];
 var DEFAULT_PUBLIC_FORM_FIELDS = [
   {
+    id: "fld_name",
+    label: "Name",
+    type: "short_text",
+    required: true,
+    placeholder: "Your full name",
+    order: 0,
+    isDefault: true,
+    sheetColumnHeader: "Name"
+  },
+  {
+    id: "fld_email",
+    label: "Email",
+    type: "email",
+    required: true,
+    placeholder: "you@example.com",
+    order: 1,
+    isDefault: true,
+    sheetColumnHeader: "Email"
+  },
+  {
     id: "fld_title",
     label: "Request Title",
     type: "short_text",
     required: true,
     placeholder: "Short summary of your request",
-    order: 0,
+    order: 2,
     isDefault: true,
     sheetColumnHeader: "Request Title"
   },
@@ -80,7 +100,7 @@ var DEFAULT_PUBLIC_FORM_FIELDS = [
     required: true,
     options: [...DEFAULT_TEAM_OPTIONS],
     placeholder: "Select your team",
-    order: 1,
+    order: 3,
     isDefault: true,
     sheetColumnHeader: "Requesting Team"
   },
@@ -91,7 +111,7 @@ var DEFAULT_PUBLIC_FORM_FIELDS = [
     required: true,
     options: [...DEFAULT_CATEGORY_OPTIONS],
     placeholder: "Select request category",
-    order: 2,
+    order: 4,
     isDefault: true,
     sheetColumnHeader: "Request Category"
   },
@@ -102,7 +122,7 @@ var DEFAULT_PUBLIC_FORM_FIELDS = [
     required: true,
     options: [...DEFAULT_USE_CASE_OPTIONS],
     placeholder: "Select primary use case",
-    order: 3,
+    order: 5,
     isDefault: true,
     sheetColumnHeader: "What is the primary use case?"
   },
@@ -112,7 +132,7 @@ var DEFAULT_PUBLIC_FORM_FIELDS = [
     type: "url",
     required: false,
     placeholder: "https://...",
-    order: 4,
+    order: 6,
     isDefault: true,
     sheetColumnHeader: "Related Link (If Applicable)"
   },
@@ -122,7 +142,7 @@ var DEFAULT_PUBLIC_FORM_FIELDS = [
     type: "long_text",
     required: true,
     placeholder: "Describe metrics, filters, date range, expected output, or context",
-    order: 5,
+    order: 7,
     isDefault: true,
     sheetColumnHeader: "Requirement Description"
   }
@@ -504,8 +524,13 @@ function sanitizePublicRequestPatch(rawBody, actor) {
 import crypto2 from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { getApp, getApps, initializeApp } from "firebase-admin/app";
-import { FieldValue, getFirestore, Timestamp } from "firebase-admin/firestore";
+import { cert, getApp, getApps, initializeApp } from "firebase-admin/app";
+import {
+  FieldValue,
+  getFirestore,
+  initializeFirestore,
+  Timestamp
+} from "firebase-admin/firestore";
 
 // src/utils/publicFormDefaults.ts
 var DEFAULT_TEAM_OPTIONS2 = [
@@ -543,12 +568,32 @@ var DEFAULT_USE_CASE_OPTIONS2 = [
 ];
 var DEFAULT_PUBLIC_FORM_FIELDS2 = [
   {
+    id: "fld_name",
+    label: "Name",
+    type: "short_text",
+    required: true,
+    placeholder: "Your full name",
+    order: 0,
+    isDefault: true,
+    sheetColumnHeader: "Name"
+  },
+  {
+    id: "fld_email",
+    label: "Email",
+    type: "email",
+    required: true,
+    placeholder: "you@example.com",
+    order: 1,
+    isDefault: true,
+    sheetColumnHeader: "Email"
+  },
+  {
     id: "fld_title",
     label: "Request Title",
     type: "short_text",
     required: true,
     placeholder: "Short summary of your request",
-    order: 0,
+    order: 2,
     isDefault: true,
     sheetColumnHeader: "Request Title"
   },
@@ -559,7 +604,7 @@ var DEFAULT_PUBLIC_FORM_FIELDS2 = [
     required: true,
     options: [...DEFAULT_TEAM_OPTIONS2],
     placeholder: "Select your team",
-    order: 1,
+    order: 3,
     isDefault: true,
     sheetColumnHeader: "Requesting Team"
   },
@@ -570,7 +615,7 @@ var DEFAULT_PUBLIC_FORM_FIELDS2 = [
     required: true,
     options: [...DEFAULT_CATEGORY_OPTIONS2],
     placeholder: "Select request category",
-    order: 2,
+    order: 4,
     isDefault: true,
     sheetColumnHeader: "Request Category"
   },
@@ -581,7 +626,7 @@ var DEFAULT_PUBLIC_FORM_FIELDS2 = [
     required: true,
     options: [...DEFAULT_USE_CASE_OPTIONS2],
     placeholder: "Select primary use case",
-    order: 3,
+    order: 5,
     isDefault: true,
     sheetColumnHeader: "What is the primary use case?"
   },
@@ -591,7 +636,7 @@ var DEFAULT_PUBLIC_FORM_FIELDS2 = [
     type: "url",
     required: false,
     placeholder: "https://...",
-    order: 4,
+    order: 6,
     isDefault: true,
     sheetColumnHeader: "Related Link (If Applicable)"
   },
@@ -601,7 +646,7 @@ var DEFAULT_PUBLIC_FORM_FIELDS2 = [
     type: "long_text",
     required: true,
     placeholder: "Describe metrics, filters, date range, expected output, or context",
-    order: 5,
+    order: 7,
     isDefault: true,
     sheetColumnHeader: "Requirement Description"
   }
@@ -619,9 +664,87 @@ var COLLECTION_IDEMPOTENCY = "publicRequestIdempotency";
 var COLLECTION_RETENTION_LOGS = "retentionAuditLogs";
 var COLLECTION_NOTIFICATIONS = "notifications";
 var COLLECTION_AUDIT_LOGS = "taskAuditLogs";
+var runtimeDefaults = {};
 var cachedConfig = null;
+var cachedDb = null;
+var cachedDbKey = "";
+function getServerEnv(name) {
+  try {
+    const netlifyGlobal = globalThis.Netlify;
+    const fromNetlify = netlifyGlobal?.env?.get?.(name);
+    if (typeof fromNetlify === "string" && fromNetlify.trim()) {
+      return fromNetlify.trim();
+    }
+  } catch {
+  }
+  return String(process.env[name] || "").trim();
+}
+function normalizePrivateKey(raw) {
+  let key = raw.trim();
+  if (key.startsWith('"') && key.endsWith('"') || key.startsWith("'") && key.endsWith("'")) {
+    key = key.slice(1, -1);
+  }
+  return key.replace(/\\n/g, "\n").trim();
+}
+function loadServiceAccountFromEnv() {
+  const rawJson = getServerEnv("FIREBASE_SERVICE_ACCOUNT_JSON");
+  if (rawJson) {
+    try {
+      const jsonText = rawJson.trim().startsWith("{") ? rawJson.trim() : Buffer.from(rawJson.trim(), "base64").toString("utf8");
+      const parsed = JSON.parse(jsonText);
+      const clientEmail2 = String(parsed.client_email || parsed.clientEmail || "").trim();
+      const privateKey = normalizePrivateKey(
+        String(parsed.private_key || parsed.privateKey || "")
+      );
+      const projectId = String(parsed.project_id || parsed.projectId || "").trim();
+      if (clientEmail2 && privateKey.includes("BEGIN PRIVATE KEY")) {
+        return {
+          projectId: projectId || void 0,
+          clientEmail: clientEmail2,
+          privateKey
+        };
+      }
+    } catch {
+    }
+  }
+  const clientEmail = getServerEnv("FIREBASE_CLIENT_EMAIL");
+  const rawPrivateKey = getServerEnv("FIREBASE_PRIVATE_KEY");
+  if (clientEmail && rawPrivateKey) {
+    const privateKey = normalizePrivateKey(rawPrivateKey);
+    if (privateKey.includes("BEGIN PRIVATE KEY")) {
+      return {
+        projectId: getServerEnv("FIREBASE_PROJECT_ID") || void 0,
+        clientEmail,
+        privateKey
+      };
+    }
+  }
+  return null;
+}
+function isServerlessNonGcpRuntime() {
+  return Boolean(
+    getServerEnv("NETLIFY") || getServerEnv("AWS_LAMBDA_FUNCTION_NAME") || getServerEnv("AWS_EXECUTION_ENV") || getServerEnv("VERCEL")
+  );
+}
+function hasServerFirestoreCredentials() {
+  if (loadServiceAccountFromEnv()) return true;
+  if (getServerEnv("GOOGLE_APPLICATION_CREDENTIALS")) return true;
+  if (isServerlessNonGcpRuntime()) return false;
+  return true;
+}
+var MissingFirestoreCredentialsError = class extends Error {
+  constructor(message) {
+    super(
+      message || "Server Firebase credentials are not configured. On Netlify, add FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY (or FIREBASE_SERVICE_ACCOUNT_JSON) for a service account with roles/datastore.user, or host the backend on Google Cloud Run."
+    );
+    this.name = "MissingFirestoreCredentialsError";
+  }
+};
 function loadFirebaseAppletConfig() {
   if (cachedConfig) return cachedConfig;
+  const envProjectId = getServerEnv("FIREBASE_PROJECT_ID") || getServerEnv("GCLOUD_PROJECT") || getServerEnv("GOOGLE_CLOUD_PROJECT");
+  const envDatabaseId = getServerEnv("FIRESTORE_DATABASE_ID");
+  let fileConfig = {};
   const candidates = [
     path.resolve(process.cwd(), "firebase-applet-config.json"),
     path.resolve(process.cwd(), "..", "firebase-applet-config.json")
@@ -629,24 +752,43 @@ function loadFirebaseAppletConfig() {
   for (const candidate of candidates) {
     try {
       if (fs.existsSync(candidate)) {
-        cachedConfig = JSON.parse(fs.readFileSync(candidate, "utf8"));
-        return cachedConfig;
+        fileConfig = JSON.parse(fs.readFileSync(candidate, "utf8"));
+        break;
       }
     } catch {
     }
   }
   cachedConfig = {
-    projectId: process.env.FIREBASE_PROJECT_ID || process.env.GCLOUD_PROJECT || "",
-    firestoreDatabaseId: process.env.FIRESTORE_DATABASE_ID || ""
+    projectId: (fileConfig.projectId || runtimeDefaults.projectId || envProjectId || "").trim(),
+    firestoreDatabaseId: (fileConfig.firestoreDatabaseId || runtimeDefaults.firestoreDatabaseId || envDatabaseId || "").trim()
   };
   return cachedConfig;
 }
 function getAdminFirestore() {
+  if (!hasServerFirestoreCredentials()) {
+    throw new MissingFirestoreCredentialsError();
+  }
+  const serviceAccount = loadServiceAccountFromEnv();
   const cfg = loadFirebaseAppletConfig();
-  const projectId = (cfg.projectId || "").trim();
-  const app = getApps().length ? getApp() : initializeApp(projectId ? { projectId } : void 0);
+  const projectId = (cfg.projectId || serviceAccount?.projectId || "").trim();
   const dbId = (cfg.firestoreDatabaseId || "").trim();
-  return dbId && dbId !== "(default)" ? getFirestore(app, dbId) : getFirestore(app);
+  const key = `${projectId}::${dbId || "(default)"}`;
+  if (cachedDb && cachedDbKey === key) {
+    return cachedDb;
+  }
+  const app = getApps().length ? getApp() : initializeApp({
+    ...serviceAccount ? { credential: cert(serviceAccount) } : {},
+    ...projectId ? { projectId } : {}
+  });
+  let db;
+  try {
+    db = dbId && dbId !== "(default)" ? initializeFirestore(app, { preferRest: true }, dbId) : initializeFirestore(app, { preferRest: true });
+  } catch {
+    db = dbId && dbId !== "(default)" ? getFirestore(app, dbId) : getFirestore(app);
+  }
+  cachedDb = db;
+  cachedDbKey = key;
+  return db;
 }
 function hashIdempotencyKey(rawKey) {
   return crypto2.createHash("sha256").update(rawKey.trim()).digest("hex").slice(0, 64);
@@ -664,10 +806,18 @@ function makeDefaultConfig() {
   };
 }
 function isPermissionError(err) {
+  if (err instanceof MissingFirestoreCredentialsError) return true;
   const msg = err instanceof Error ? err.message : String(err || "");
   return msg.includes("PERMISSION_DENIED") || msg.includes("Missing or insufficient permissions") || msg.includes("7 PERMISSION_DENIED") || msg.includes("Could not load the default credentials") || msg.includes("Unable to detect a Project Id");
 }
 function formatFirestoreBackendError(err) {
+  if (err instanceof MissingFirestoreCredentialsError) {
+    return {
+      status: 503,
+      iamRequired: true,
+      error: err.message
+    };
+  }
   if (isPermissionError(err)) {
     return {
       status: 503,
@@ -713,10 +863,17 @@ async function getFirestoreFormConfig() {
   };
 }
 async function resolveFirestoreFormConfig() {
+  if (!hasServerFirestoreCredentials()) {
+    return makeDefaultConfig();
+  }
   try {
     const existing = await getFirestoreFormConfig();
     if (existing) return existing;
-  } catch {
+  } catch (err) {
+    console.error(
+      "[resolveFirestoreFormConfig] Falling back to default form config:",
+      err instanceof Error ? err.message : String(err || "unknown error")
+    );
   }
   return makeDefaultConfig();
 }

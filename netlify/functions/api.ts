@@ -12,6 +12,7 @@ import {
   validateAndBuildPublicSubmission,
 } from '../../shared/publicRequestBackend';
 import {
+  configureFirebaseAdminDefaults,
   deletePublicRequestFromFirestore,
   formatFirestoreBackendError,
   getRetentionStatusFromFirestore,
@@ -22,6 +23,11 @@ import {
   saveFirestoreFormConfig,
   submitPublicRequestToFirestore,
 } from '../../shared/firebasePublicRequests';
+
+configureFirebaseAdminDefaults({
+  projectId: firebaseConfig.projectId,
+  firestoreDatabaseId: firebaseConfig.firestoreDatabaseId,
+});
 
 const ALLOWED_AUDIO_MIME_TYPES = new Set([
   'audio/webm',
@@ -848,6 +854,7 @@ async function readJsonBody(
 }
 
 export default async function handler(req: Request): Promise<Response> {
+  try {
   const url = new URL(req.url);
   const route = url.pathname
     .replace(/^\/\.netlify\/functions\/api/, '')
@@ -1244,6 +1251,10 @@ export default async function handler(req: Request): Promise<Response> {
         saved.deduplicated ? 200 : 201
       );
     } catch (err) {
+      console.error(
+        '[POST /api/public-request/submit]',
+        err instanceof Error ? err.message : String(err || 'unknown error')
+      );
       const formatted = formatFirestoreBackendError(err);
       return jsonResponse(
         {
@@ -1268,6 +1279,10 @@ export default async function handler(req: Request): Promise<Response> {
     try {
       retention = await getRetentionStatusFromFirestore();
     } catch (err) {
+      console.error(
+        '[GET /api/public-requests/config]',
+        err instanceof Error ? err.message : String(err || 'unknown error')
+      );
       const formatted = formatFirestoreBackendError(err);
       configured = !formatted.iamRequired;
       lastError = formatted.error;
@@ -1306,8 +1321,8 @@ export default async function handler(req: Request): Promise<Response> {
     }
 
     try {
-      await saveBlobsFormConfig(sanitized.config);
       await saveFirestoreFormConfig(sanitized.config);
+      await saveBlobsFormConfig(sanitized.config);
       return jsonResponse({
         ok: true,
         config: sanitized.config,
@@ -1315,6 +1330,10 @@ export default async function handler(req: Request): Promise<Response> {
         sheetSyncWarning: '',
       });
     } catch (err) {
+      console.error(
+        '[PUT /api/public-requests/config]',
+        err instanceof Error ? err.message : String(err || 'unknown error')
+      );
       const formatted = formatFirestoreBackendError(err);
       return jsonResponse({ ok: false, error: formatted.error }, formatted.status);
     }
@@ -1333,6 +1352,10 @@ export default async function handler(req: Request): Promise<Response> {
         retention,
       });
     } catch (err) {
+      console.error(
+        '[POST /api/public-requests/test-connection]',
+        err instanceof Error ? err.message : String(err || 'unknown error')
+      );
       const formatted = formatFirestoreBackendError(err);
       return jsonResponse(
         {
@@ -1359,6 +1382,10 @@ export default async function handler(req: Request): Promise<Response> {
         fetchedAtMs: Date.now(),
       });
     } catch (err) {
+      console.error(
+        '[GET /api/public-requests]',
+        err instanceof Error ? err.message : String(err || 'unknown error')
+      );
       const formatted = formatFirestoreBackendError(err);
       return jsonResponse(
         {
@@ -1428,6 +1455,10 @@ export default async function handler(req: Request): Promise<Response> {
         appliedPatch: checked.patch,
       });
     } catch (err) {
+      console.error(
+        '[PATCH /api/public-requests/:id]',
+        err instanceof Error ? err.message : String(err || 'unknown error')
+      );
       const formatted = formatFirestoreBackendError(err);
       return jsonResponse({ ok: false, error: formatted.error }, formatted.status);
     }
@@ -1455,10 +1486,24 @@ export default async function handler(req: Request): Promise<Response> {
       }
       return jsonResponse(result);
     } catch (err) {
+      console.error(
+        '[DELETE /api/public-requests/:id]',
+        err instanceof Error ? err.message : String(err || 'unknown error')
+      );
       const formatted = formatFirestoreBackendError(err);
       return jsonResponse({ ok: false, error: formatted.error }, formatted.status);
     }
   }
 
   return jsonResponse({ error: 'Not found' }, 404);
+  } catch (err) {
+    console.error(
+      '[netlify-api-unhandled]',
+      err instanceof Error ? err.message : String(err || 'unknown error')
+    );
+    return jsonResponse(
+      { ok: false, error: 'Internal server error processing API request.' },
+      500
+    );
+  }
 }

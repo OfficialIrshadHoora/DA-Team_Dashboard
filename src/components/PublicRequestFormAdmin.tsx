@@ -402,7 +402,7 @@ export const PublicRequestFormAdmin: React.FC<PublicRequestFormAdminProps> = ({
           .map((f) => ({ ...f, options: f.options ? [...f.options] : undefined }))
       );
       setConfirmRestore(false);
-      onNotice('Restored the 6 default form fields.');
+      onNotice('Restored the 8 default form fields.');
     } catch (err) {
       onError(err, 'Unable to restore default fields.');
     } finally {
@@ -883,12 +883,12 @@ export const PublicRequestFormAdmin: React.FC<PublicRequestFormAdminProps> = ({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
-                <span>Restore Default 6 Fields</span>
+                <span>Restore Default 8 Fields</span>
               </button>
             ) : (
               <div className="flex items-center gap-2">
                 <span className="text-xs font-medium text-amber-700 dark:text-amber-300">
-                  Reset published form to default 6 fields?
+                  Reset published form to default 8 fields?
                 </span>
                 <button
                   type="button"

@@ -98,17 +98,37 @@ export const DEFAULT_USE_CASE_OPTIONS = [
 ];
 
 /**
- * Default 6 fields for the Hoora - DA Team Public Request Form.
+ * Default 8 fields for the Hoora - DA Team Public Request Form.
  * Stable internal IDs never change even if Admin renames labels.
  */
 export const DEFAULT_PUBLIC_FORM_FIELDS: PublicFormField[] = [
+  {
+    id: 'fld_name',
+    label: 'Name',
+    type: 'short_text',
+    required: true,
+    placeholder: 'Your full name',
+    order: 0,
+    isDefault: true,
+    sheetColumnHeader: 'Name',
+  },
+  {
+    id: 'fld_email',
+    label: 'Email',
+    type: 'email',
+    required: true,
+    placeholder: 'you@example.com',
+    order: 1,
+    isDefault: true,
+    sheetColumnHeader: 'Email',
+  },
   {
     id: 'fld_title',
     label: 'Request Title',
     type: 'short_text',
     required: true,
     placeholder: 'Short summary of your request',
-    order: 0,
+    order: 2,
     isDefault: true,
     sheetColumnHeader: 'Request Title',
   },
@@ -119,7 +139,7 @@ export const DEFAULT_PUBLIC_FORM_FIELDS: PublicFormField[] = [
     required: true,
     options: [...DEFAULT_TEAM_OPTIONS],
     placeholder: 'Select your team',
-    order: 1,
+    order: 3,
     isDefault: true,
     sheetColumnHeader: 'Requesting Team',
   },
@@ -130,7 +150,7 @@ export const DEFAULT_PUBLIC_FORM_FIELDS: PublicFormField[] = [
     required: true,
     options: [...DEFAULT_CATEGORY_OPTIONS],
     placeholder: 'Select request category',
-    order: 2,
+    order: 4,
     isDefault: true,
     sheetColumnHeader: 'Request Category',
   },
@@ -141,7 +161,7 @@ export const DEFAULT_PUBLIC_FORM_FIELDS: PublicFormField[] = [
     required: true,
     options: [...DEFAULT_USE_CASE_OPTIONS],
     placeholder: 'Select primary use case',
-    order: 3,
+    order: 5,
     isDefault: true,
     sheetColumnHeader: 'What is the primary use case?',
   },
@@ -151,7 +171,7 @@ export const DEFAULT_PUBLIC_FORM_FIELDS: PublicFormField[] = [
     type: 'url',
     required: false,
     placeholder: 'https://...',
-    order: 4,
+    order: 6,
     isDefault: true,
     sheetColumnHeader: 'Related Link (If Applicable)',
   },
@@ -161,7 +181,7 @@ export const DEFAULT_PUBLIC_FORM_FIELDS: PublicFormField[] = [
     type: 'long_text',
     required: true,
     placeholder: 'Describe metrics, filters, date range, expected output, or context',
-    order: 5,
+    order: 7,
     isDefault: true,
     sheetColumnHeader: 'Requirement Description',
   },

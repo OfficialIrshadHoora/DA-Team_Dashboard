@@ -3,6 +3,11 @@
   publish = "dist"
   functions = "netlify/functions"
 
+[functions]
+  node_bundler = "esbuild"
+  external_node_modules = ["firebase-admin", "@google/genai", "@google-cloud/firestore", "google-auth-library", "gaxios", "gcp-metadata", "google-gax", "@grpc/grpc-js", "@grpc/proto-loader"]
+  included_files = ["firebase-applet-config.json"]
+
 [[redirects]]
   from = "/api/*"
   to = "/.netlify/functions/api/:splat"
